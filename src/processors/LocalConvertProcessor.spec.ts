@@ -250,7 +250,7 @@ test('ImageSubtitleProfile overlays selected PGS stream, ignores attached_pic, a
     const defaultArgs = await buildImageSubProfile({ '/tmp/ep01.mkv': pgsSampleStreams() }).getCommandArgs();
     t.deepEqual(defaultArgs, [
         '-i', '/tmp/ep01.mkv',
-        '-filter_complex', '[0:0][0:3]overlay[v]',
+        '-filter_complex', '[0:0][0:3]overlay=eof_action=pass[v]',
         '-map', '[v]',
         '-map', '0:1',
         '-c:v', 'libx264',
@@ -264,7 +264,7 @@ test('ImageSubtitleProfile overlays selected PGS stream, ignores attached_pic, a
         { '/tmp/ep01.mkv': pgsSampleStreams() },
         { propertyName: 'tags.title', propertyValueRegex: '繁體' }
     ).getCommandArgs();
-    t.is(tcArgs[tcArgs.indexOf('-filter_complex') + 1], '[0:0][0:4]overlay[v]');
+    t.is(tcArgs[tcArgs.indexOf('-filter_complex') + 1], '[0:0][0:4]overlay=eof_action=pass[v]');
 
     const streamsWithDefaultSecondSub = pgsSampleStreams();
     streamsWithDefaultSecondSub[4].disposition = { ...baseDisposition, default: 1 };
@@ -272,7 +272,7 @@ test('ImageSubtitleProfile overlays selected PGS stream, ignores attached_pic, a
         { '/tmp/ep01.mkv': streamsWithDefaultSecondSub },
         { selectDefault: true }
     ).getCommandArgs();
-    t.is(defaultSubArgs[defaultSubArgs.indexOf('-filter_complex') + 1], '[0:0][0:4]overlay[v]');
+    t.is(defaultSubArgs[defaultSubArgs.indexOf('-filter_complex') + 1], '[0:0][0:4]overlay=eof_action=pass[v]');
 });
 
 test('ImageSubtitleProfile scales mismatched subtitle canvas and encodes non-AAC audio', async t => {
@@ -284,7 +284,7 @@ test('ImageSubtitleProfile scales mismatched subtitle canvas and encodes non-AAC
     const internalAudioArgs = await buildImageSubProfile({ '/tmp/ep01.mkv': streams }).getCommandArgs();
     t.deepEqual(internalAudioArgs, [
         '-i', '/tmp/ep01.mkv',
-        '-filter_complex', '[0:2]scale=1280:720[sub];[0:0][sub]overlay[v]',
+        '-filter_complex', '[0:2]scale=1280:720[sub];[0:0][sub]overlay=eof_action=pass[v]',
         '-map', '[v]',
         '-map', '0:1',
         '-c:v', 'libx264',
@@ -305,7 +305,7 @@ test('ImageSubtitleProfile scales mismatched subtitle canvas and encodes non-AAC
     t.deepEqual(externalAudioArgs.slice(0, 10), [
         '-i', '/tmp/ep01.mkv',
         '-i', '/tmp/extracted.ac3',
-        '-filter_complex', '[0:2]scale=1280:720[sub];[0:0][sub]overlay[v]',
+        '-filter_complex', '[0:2]scale=1280:720[sub];[0:0][sub]overlay=eof_action=pass[v]',
         '-map', '[v]',
         '-map', '1:0'
     ]);
