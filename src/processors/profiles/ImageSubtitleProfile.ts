@@ -74,9 +74,11 @@ export class ImageSubtitleProfile extends BaseProfile {
             videoStream.height &&
             (subtitleStream.width !== videoStream.width || subtitleStream.height !== videoStream.height)
         );
+        // Use eof_action=pass (repeatlast=0) so framesync sets sync=0 on the subtitle input; otherwise
+        // pgssubdec's UINT32_MAX end_display_time emits a +49.7d frame after video EOF and breaks MP4 muxing.
         const filterComplex = needsScale
-            ? `[0:${subtitleStream.index}]scale=${videoStream.width}:${videoStream.height}[sub];[0:${videoStream.index}][sub]overlay[v]`
-            : `[0:${videoStream.index}][0:${subtitleStream.index}]overlay[v]`;
+            ? `[0:${subtitleStream.index}]scale=${videoStream.width}:${videoStream.height}[sub];[0:${videoStream.index}][sub]overlay=eof_action=pass[v]`
+            : `[0:${videoStream.index}][0:${subtitleStream.index}]overlay=eof_action=pass[v]`;
 
         const inputArgs = ['-i', this.action.videoFilePath];
         const audioMapArgs: string[] = [];
