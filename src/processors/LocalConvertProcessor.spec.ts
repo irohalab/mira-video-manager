@@ -322,3 +322,54 @@ test('ImageSubtitleProfile scales mismatched subtitle canvas and encodes non-AAC
     );
 });
 
+test('ImageSubtitleProfile selects matching audio stream across multiple audio tracks', async t => {
+    const multiAudioStreams = pgsSampleStreams();
+    multiAudioStreams[1].disposition = { ...baseDisposition, default: 1 };
+    multiAudioStreams[1].tags = { language: 'chi', title: 'Mandarin AAC' };
+    multiAudioStreams[2].tags = { language: 'jpn', title: 'Japanese Dolby Digital Plus' };
+
+    const explicitAudioArgs = await buildImageSubProfile(
+        { '/tmp/ep01.mkv': multiAudioStreams },
+        { audioPropertyName: 'tags.language', audioPropertyValueRegex: '(jpn|ja)' }
+    ).getCommandArgs();
+    t.is(explicitAudioArgs[explicitAudioArgs.indexOf('-map', explicitAudioArgs.indexOf('[v]')) + 1], '0:2');
+    t.is(explicitAudioArgs[explicitAudioArgs.indexOf('-c:a') + 1], 'aac');
+
+    const defaultWinsArgs = await buildImageSubProfile(
+        { '/tmp/ep01.mkv': multiAudioStreams },
+        { audioPropertyName: 'tags.language', audioPropertyValueRegex: '(jpn|ja)', audioSelectDefault: true }
+    ).getCommandArgs();
+    t.is(defaultWinsArgs[defaultWinsArgs.indexOf('-map', defaultWinsArgs.indexOf('[v]')) + 1], '0:1');
+    t.is(defaultWinsArgs[defaultWinsArgs.indexOf('-c:a') + 1], 'copy');
+
+    const propertyBeforeDefaultStreams = pgsSampleStreams();
+    propertyBeforeDefaultStreams[1].tags = { language: 'jpn', title: 'Japanese AAC' };
+    propertyBeforeDefaultStreams[2].disposition = { ...baseDisposition, default: 1 };
+    propertyBeforeDefaultStreams[2].tags = { language: 'chi', title: 'Mandarin EAC3' };
+    const propertyFirstArgs = await buildImageSubProfile(
+        { '/tmp/ep01.mkv': propertyBeforeDefaultStreams },
+        { audioPropertyName: 'tags.language', audioPropertyValueRegex: '(jpn|ja)', audioSelectDefault: 'true' }
+    ).getCommandArgs();
+    t.is(propertyFirstArgs[propertyFirstArgs.indexOf('-map', propertyFirstArgs.indexOf('[v]')) + 1], '0:1');
+
+    const singleAudioFallbackArgs = await buildImageSubProfile(
+        {
+            '/tmp/ep01.mkv': [
+                multiAudioStreams[0],
+                { index: 1, codec_type: 'audio', codec_name: 'aac', channels: 2, tags: { language: 'und' } },
+                multiAudioStreams[3]
+            ]
+        },
+        { audioPropertyName: 'tags.language', audioPropertyValueRegex: '(jpn|ja)' }
+    ).getCommandArgs();
+    t.is(singleAudioFallbackArgs[singleAudioFallbackArgs.indexOf('-map', singleAudioFallbackArgs.indexOf('[v]')) + 1], '0:1');
+
+    await t.throwsAsync(
+        buildImageSubProfile(
+            { '/tmp/ep01.mkv': multiAudioStreams },
+            { audioPropertyName: 'tags.language', audioPropertyValueRegex: '^eng$' }
+        ).getCommandArgs(),
+        { message: 'Could not find audio track that match condition' }
+    );
+});
+

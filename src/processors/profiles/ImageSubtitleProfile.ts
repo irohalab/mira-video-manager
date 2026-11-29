@@ -15,7 +15,7 @@
  */
 
 import { ConvertAction } from '../../domains/ConvertAction';
-import { StreamInfo, SubtitleStreamInfo } from '../../domains/Media/StreamInfo';
+import { AudioStreamInfo, StreamInfo, SubtitleStreamInfo } from '../../domains/Media/StreamInfo';
 import { AudioStream } from '../../utils/Runtime/AudioStream';
 import { MediaContainer } from '../../utils/Runtime/MediaContainer';
 import { getStreamsWithFfprobe } from '../../utils/VideoProber';
@@ -25,6 +25,9 @@ export type ImageSubtitleExtraData = {
     propertyName?: string;
     propertyValueRegex?: string;
     selectDefault?: boolean | string;
+    audioPropertyName?: string;
+    audioPropertyValueRegex?: string;
+    audioSelectDefault?: boolean | string;
 };
 
 const DEFAULT_PROPERTY = 'tags.language';
@@ -87,14 +90,18 @@ export class ImageSubtitleProfile extends BaseProfile {
         if (this.action.audioFilePath) {
             inputArgs.push('-i', this.action.audioFilePath);
             const externalStreams = await this._getStreams(this.action.audioFilePath);
-            const externalAudio = new MediaContainer({ format: null, streams: externalStreams }).getDefaultAudioStreamInfo();
+            const externalContainer = new MediaContainer({ format: null, streams: externalStreams });
+            if (externalContainer.audioStreamCount() === 0) {
+                throw new Error('Could not find audio stream in audioFilePath');
+            }
+            const externalAudio = this.findAudioStream(externalStreams, externalContainer);
             if (!externalAudio) {
                 throw new Error('Could not find audio stream in audioFilePath');
             }
             audioMapArgs.push('-map', `1:${externalAudio.index}`);
             audioCodecArgs.push('-c:a', new AudioStream(externalAudio).isPlayable() ? 'copy' : 'aac');
         } else {
-            const audioStream = mediaContainer.getDefaultAudioStreamInfo();
+            const audioStream = this.findAudioStream(streams, mediaContainer);
             if (audioStream) {
                 audioMapArgs.push('-map', `0:${audioStream.index}`);
                 audioCodecArgs.push('-c:a', new AudioStream(audioStream).isPlayable() ? 'copy' : 'aac');
@@ -144,14 +151,7 @@ export class ImageSubtitleProfile extends BaseProfile {
             if (isSelectDefault && info.disposition?.default === 1) {
                 return info;
             }
-            let prop: any = info;
-            for (const p of pvNamePaths) {
-                prop = prop?.[p];
-                if (prop === undefined || prop === null) {
-                    break;
-                }
-            }
-            if ((typeof prop === 'string' || typeof prop === 'number') && pvRegExp.test(String(prop))) {
+            if (this.matchesStreamProperty(info, pvNamePaths, pvRegExp)) {
                 return info;
             }
         }
@@ -161,5 +161,51 @@ export class ImageSubtitleProfile extends BaseProfile {
         }
 
         throw new Error('Could not find track that match condition');
+    }
+
+    private findAudioStream(streams: StreamInfo[], mediaContainer: MediaContainer): AudioStreamInfo | null {
+        const audioStreams = streams.filter(
+            (s): s is AudioStreamInfo => s.codec_type === 'audio'
+        );
+        const extraData = this._extraData && typeof this._extraData === 'object' ? this._extraData : {};
+        const isSelectDefault = extraData.audioSelectDefault === true || extraData.audioSelectDefault === 'true';
+        const { audioPropertyName, audioPropertyValueRegex } = extraData;
+
+        if (!audioPropertyName || !audioPropertyValueRegex) {
+            return mediaContainer.getDefaultAudioStreamInfo();
+        }
+
+        if (audioStreams.length === 0) {
+            throw new Error('Could not find audio track that match condition');
+        }
+
+        const pvNamePaths = audioPropertyName.split('.');
+        const pvRegExp = new RegExp(audioPropertyValueRegex, 'i');
+
+        for (const info of audioStreams) {
+            if (isSelectDefault && info.disposition?.default === 1) {
+                return info;
+            }
+            if (this.matchesStreamProperty(info, pvNamePaths, pvRegExp)) {
+                return info;
+            }
+        }
+
+        if (audioStreams.length === 1) {
+            return audioStreams[0];
+        }
+
+        throw new Error('Could not find audio track that match condition');
+    }
+
+    private matchesStreamProperty(info: StreamInfo, pvNamePaths: string[], pvRegExp: RegExp): boolean {
+        let prop: any = info;
+        for (const p of pvNamePaths) {
+            prop = prop?.[p];
+            if (prop === undefined || prop === null) {
+                return false;
+            }
+        }
+        return (typeof prop === 'string' || typeof prop === 'number') && pvRegExp.test(String(prop));
     }
 }
