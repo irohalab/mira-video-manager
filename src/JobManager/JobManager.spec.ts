@@ -36,6 +36,9 @@ import { FakeJobMetadataHelper } from '../test-helpers/FakeJobMetadataHelper';
 import { JobMetadataHelper } from './JobMetadataHelper';
 import { FakeSentry } from '../test-helpers/FakeSentry';
 import { FileManageService } from '../services/FileManageService';
+import { AgentPlanningError } from '../agent/AgentPlanningError';
+import { ConversionPlanningAgent } from '../agent/ConversionPlanningAgent';
+import { Action } from '../domains/Action';
 
 type Cxt = { container: Container };
 
@@ -289,6 +292,136 @@ test.serial('Should not overwrite Canceled or Pause job status when a late EVENT
     const savedCanceled = await jobRepo.findOne({ id: canceledJob.id });
     t.is(savedCanceled.status, JobStatus.Canceled);
     t.false(failEmitted);
+});
+
+test.serial('Agent job downloads files first, invokes ConversionPlanningAgent, persists actionMap, and skips planning on resume', async (t) => {
+    const context = t.context as Cxt;
+    const container = context.container;
+    const configManager = container.get<ConfigManager>(TYPES.ConfigManager);
+    const dbService = container.get<DatabaseService>(TYPES.DatabaseService);
+    const jobRepo = dbService.getJobRepository();
+    const jobExecutorId = await configManager.jobExecutorId();
+
+    const callOrder: string[] = [];
+    const fileManager = container.get<FileManageService>(FileManageService);
+    fileManager.checkExists = async () => false;
+    fileManager.downloadFile = async (rf) => {
+        callOrder.push(`download:${rf.filename}`);
+        return `/tmp/${rf.filename}`;
+    };
+    container.rebind<FileManageService>(FileManageService).toConstantValue(fileManager);
+
+    const plannedAct = new Action();
+    let planCalls = 0;
+    const fakeAgent: ConversionPlanningAgent = {
+        plan: async () => {
+            planCalls++;
+            callOrder.push('plan');
+            return {
+                actionMap: { [plannedAct.id]: plannedAct },
+                turnsUsed: 2,
+                summary: 'Planned 1 action'
+            };
+        }
+    };
+    container.bind<ConversionPlanningAgent>(TYPES_VM.ConversionPlanningAgent).toConstantValue(fakeAgent);
+
+    const job = createJob(jobExecutorId, JobStatus.Queueing);
+    job.actionMap = null;
+    job.jobMessage.useAgent = true;
+    job.jobMessage.actions = null;
+    job.jobMessage.agentConfig = { targetSubtitleLanguage: 'zh-Hans' };
+    await jobRepo.save(job);
+
+    const jm = container.get<JobManager>(JobManager);
+    await jm.start(job.id, jobExecutorId, false);
+    const vx = jm['_vm'] as FakeVertexManager;
+
+    t.deepEqual(callOrder, [
+        'download:test-video-2.mkv',
+        'download:test-video-2.ass',
+        'plan'
+    ]);
+    t.is(planCalls, 1);
+    t.true(vx.vxCreated);
+    const persisted = await jobRepo.findOne({ id: job.id });
+    t.truthy(persisted.actionMap?.[plannedAct.id]);
+
+    // Pause and resume: planning agent must NOT be invoked a second time
+    await jm.pause();
+    const jmResume = container.get<JobManager>(JobManager);
+    await jmResume.start(job.id, jobExecutorId, true);
+    t.is(planCalls, 1);
+});
+
+test.serial('Agent job marks UnrecoverableError on AgentPlanningError and preserves Canceled when canceled during planning', async (t) => {
+    const context = t.context as Cxt;
+    const container = context.container;
+    const configManager = container.get<ConfigManager>(TYPES.ConfigManager);
+    const dbService = container.get<DatabaseService>(TYPES.DatabaseService);
+    const jobRepo = dbService.getJobRepository();
+    const jobExecutorId = await configManager.jobExecutorId();
+
+    const fileManager = container.get<FileManageService>(FileManageService);
+    fileManager.checkExists = async () => true;
+    container.rebind<FileManageService>(FileManageService).toConstantValue(fileManager);
+
+    // 1) Explicit AgentPlanningError -> UnrecoverableError + EVENT_JOB_FAILED
+    container.bind<ConversionPlanningAgent>(TYPES_VM.ConversionPlanningAgent).toConstantValue({
+        plan: async () => {
+            throw new AgentPlanningError('MISSING_REQUIRED_STREAM', 'No Chinese subtitle stream found');
+        }
+    });
+    const failJob = createJob(jobExecutorId, JobStatus.Queueing);
+    failJob.actionMap = null;
+    failJob.jobMessage.useAgent = true;
+    failJob.jobMessage.actions = null;
+    await jobRepo.save(failJob);
+
+    const jmFail = container.get<JobManager>(JobManager);
+    let failedJobId: string | null = null;
+    jmFail.events.on(JobManager.EVENT_JOB_FAILED, (id: string) => {
+        failedJobId = id;
+    });
+    await jmFail.start(failJob.id, jobExecutorId, false);
+    t.is(failedJobId, failJob.id);
+    t.is((await jobRepo.findOne({ id: failJob.id })).status, JobStatus.UnrecoverableError);
+
+    // 2) Cancel during planning -> Canceled without EVENT_JOB_FAILED
+    let releasePlan: () => void;
+    let signalAborted = false;
+    const planGate = new Promise<void>((resolve) => {
+        releasePlan = resolve;
+    });
+    container.rebind<ConversionPlanningAgent>(TYPES_VM.ConversionPlanningAgent).toConstantValue({
+        plan: async ({ signal }) => {
+            signal?.addEventListener('abort', () => {
+                signalAborted = true;
+                releasePlan();
+            });
+            await planGate;
+            throw new Error('Aborted');
+        }
+    });
+    const cancelJob = createJob(jobExecutorId, JobStatus.Queueing);
+    cancelJob.actionMap = null;
+    cancelJob.jobMessage.useAgent = true;
+    cancelJob.jobMessage.actions = null;
+    await jobRepo.save(cancelJob);
+
+    const jmCancel = container.get<JobManager>(JobManager);
+    let cancelFailedEmitted = false;
+    jmCancel.events.on(JobManager.EVENT_JOB_FAILED, () => {
+        cancelFailedEmitted = true;
+    });
+    const startPromise = jmCancel.start(cancelJob.id, jobExecutorId, false);
+    await new Promise((r) => setTimeout(r, 20));
+    await jmCancel.cancel();
+    await startPromise;
+
+    t.true(signalAborted);
+    t.false(cancelFailedEmitted);
+    t.is((await jobRepo.findOne({ id: cancelJob.id })).status, JobStatus.Canceled);
 });
 
 

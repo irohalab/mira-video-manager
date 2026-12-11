@@ -14,12 +14,13 @@
  * limitations under the License.
  */
 
-import { inject, injectable, interfaces } from 'inversify';
+import { inject, injectable, interfaces, optional } from 'inversify';
 import { Sentry, TYPES } from '@irohalab/mira-shared';
 import { DatabaseService } from '../services/DatabaseService';
 import { ConfigManager } from '../utils/ConfigManager';
 import { Job } from '../entity/Job';
 import { JobStatus } from '../domains/JobStatus';
+import { appendFile, mkdir } from 'fs/promises';
 import { join } from 'path';
 import { getFileLogger, LOG_END_FLAG } from '../utils/Logger';
 import pino from 'pino';
@@ -30,6 +31,8 @@ import { EVENT_VERTEX_FAIL, TERMINAL_VERTEX_FINISHED, VERTEX_MANAGER_LOG, Vertex
 import { FileManageService } from '../services/FileManageService';
 import { JobMessage } from '../domains/JobMessage';
 import { JobMetadataHelper } from './JobMetadataHelper';
+import { AgentPlanningError } from '../agent/AgentPlanningError';
+import { AgentLogStreamEvent, ConversionPlanningAgent } from '../agent/ConversionPlanningAgent';
 
 @injectable()
 export class JobManager {
@@ -40,13 +43,15 @@ export class JobManager {
     private _logPath: string;
     private _jobLogger: pino.Logger;
     private _vm: VertexManager;
+    private _planningAbortController: AbortController | null = null;
 
     constructor(@inject(TYPES.DatabaseService) private _databaseService: DatabaseService,
                 @inject(TYPES.ConfigManager) private _configManager: ConfigManager,
                 @inject(TYPES_VM.VertexManagerFactory) private _vmFactory: interfaces.AutoFactory<VertexManager>,
                 private _fileManager: FileManageService,
                 @inject(TYPES_VM.JobMetadataHelper) private _metaDataHelper: JobMetadataHelper,
-                @inject(TYPES.Sentry) private _sentry: Sentry) {
+                @inject(TYPES.Sentry) private _sentry: Sentry,
+                @optional() @inject(TYPES_VM.ConversionPlanningAgent) private _planningAgent?: ConversionPlanningAgent) {
     }
 
     /**
@@ -65,11 +70,15 @@ export class JobManager {
         const jobLogFilePath = join(this._logPath, 'job-log.json');
         this._jobLogger = getFileLogger(jobLogFilePath);
 
-        if (this._job.status === JobStatus.Queueing && !resume) {
-            this._jobLogger.info('creating vertices');
-            await this._vm.createAllVertices(this._job);
-        } else {
-            await this._vm.recreateCanceledVertices(this._job);
+        const needsAgentPlanning = Boolean(this._job.jobMessage?.useAgent && !this._job.actionMap);
+
+        if (!needsAgentPlanning) {
+            if (this._job.status === JobStatus.Queueing && !resume) {
+                this._jobLogger.info('creating vertices');
+                await this._vm.createAllVertices(this._job);
+            } else {
+                await this._vm.recreateCanceledVertices(this._job);
+            }
         }
 
         if (!this._job.startTime) {
@@ -125,7 +134,14 @@ export class JobManager {
         this._jobLogger.info('start running');
         if (await this.prepareFiles(this._job.jobMessage) && this._job.status === JobStatus.Running) {
             this._jobLogger.info('Files Downloaded');
-            await this._vm.start(this._job, this._logPath);
+            if (needsAgentPlanning) {
+                if (!(await this.planAndCreateVertices(jobRepo))) {
+                    return;
+                }
+            }
+            if (this._job.status === JobStatus.Running) {
+                await this._vm.start(this._job, this._logPath);
+            }
         }
     }
 
@@ -136,6 +152,9 @@ export class JobManager {
         if (this._job && this._job.status === JobStatus.Running) {
             this._job.status = JobStatus.Canceled;
             this._job.jobExecutorId = null;
+            if (this._planningAbortController) {
+                this._planningAbortController.abort(new Error('Job canceled'));
+            }
             await this._vm.stop(this._job.id);
             const jobRepo = this._databaseService.getJobRepository();
             this._job = await jobRepo.save(this._job) as Job;
@@ -151,6 +170,9 @@ export class JobManager {
         if (this._job && this._job.status === JobStatus.Running) {
             this._jobLogger.info('trying to pause job.');
             this._job.status = JobStatus.Pause;
+            if (this._planningAbortController) {
+                this._planningAbortController.abort(new Error('Job paused'));
+            }
             await this._vm.stop(this._job.id);
             const jobRepo = this._databaseService.getJobRepository();
             this._job = await jobRepo.save(this._job) as Job;
@@ -158,6 +180,92 @@ export class JobManager {
             this._jobLogger.info(LOG_END_FLAG);
         }
         return null;
+    }
+
+    private async planAndCreateVertices(jobRepo: ReturnType<DatabaseService['getJobRepository']>): Promise<boolean> {
+        if (!this._planningAgent) {
+            const missingErr = new Error('ConversionPlanningAgent is not bound on JobExecutor');
+            this._jobLogger.error(missingErr);
+            this._jobLogger.info(LOG_END_FLAG);
+            this._sentry.capture(missingErr);
+            this._job.status = JobStatus.UnrecoverableError;
+            this._job = await jobRepo.save(this._job) as Job;
+            this.events.emit(JobManager.EVENT_JOB_FAILED, this._job.id);
+            return false;
+        }
+
+        const msg = this._job.jobMessage;
+        const videoLocalPath = this._fileManager.getLocalPath(msg.videoFile.filename, msg.id);
+        const otherLocalPaths = (msg.otherFiles || []).map((rf) => ({
+            filename: rf.filename,
+            localPath: this._fileManager.getLocalPath(rf.filename, msg.id)
+        }));
+
+        const agentLogPath = join(this._logPath, 'agent-log.json');
+        let logDirCreated = false;
+        const appendAgentEvent = async (payloadObj: AgentLogStreamEvent | { msg: string }) => {
+            if (!logDirCreated) {
+                await mkdir(this._logPath, { recursive: true });
+                logDirCreated = true;
+            }
+            await appendFile(agentLogPath, `${JSON.stringify(payloadObj)}\n`, 'utf-8');
+        };
+
+        this._planningAbortController = new AbortController();
+        try {
+            this._jobLogger.info('Starting ConversionPlanningAgent');
+            const planResult = await this._planningAgent.plan({
+                jobMessage: msg,
+                videoLocalPath,
+                otherLocalPaths,
+                logger: this._jobLogger,
+                signal: this._planningAbortController.signal,
+                onStreamEvent: appendAgentEvent
+            });
+            await appendAgentEvent({ msg: LOG_END_FLAG });
+            this._planningAbortController = null;
+
+            if (this._job.status !== JobStatus.Running) {
+                return false;
+            }
+
+            this._job.actionMap = planResult.actionMap;
+            this._job.jobMessage.actions = planResult.actionMap;
+            this._job = await jobRepo.save(this._job) as Job;
+            const actionIds = Object.keys(planResult.actionMap);
+            this._jobLogger.info(
+                `[Agent] Plan persisted in ${planResult.turnsUsed} turn(s): [${actionIds.join(', ')}]` +
+                (planResult.summary ? ` — ${planResult.summary}` : '')
+            );
+
+            await this._vm.createAllVertices(this._job);
+            return this._job.status === JobStatus.Running;
+        } catch (err) {
+            try {
+                await appendAgentEvent({ msg: LOG_END_FLAG });
+            } catch {
+                // Ignore secondary log-end write errors
+            }
+            this._planningAbortController = null;
+            if (this._job.status === JobStatus.Canceled || this._job.status === JobStatus.Pause) {
+                return false;
+            }
+            this._job.status = JobStatus.UnrecoverableError;
+            this._job = await jobRepo.save(this._job) as Job;
+            if (err instanceof AgentPlanningError) {
+                this._jobLogger.error(
+                    err.toDiagnostics(),
+                    `[Agent Aborted: ${err.code}] ${err.reason}` + (err.evidence ? ` | Evidence: ${err.evidence}` : '')
+                );
+            } else {
+                this._jobLogger.error(err);
+                this._sentry.capture(err);
+            }
+            this._jobLogger.error('Job failed during agent planning');
+            this._jobLogger.info(LOG_END_FLAG);
+            this.events.emit(JobManager.EVENT_JOB_FAILED, this._job.id);
+            return false;
+        }
     }
 
     private async onVxFailed(error: any): Promise<any> {

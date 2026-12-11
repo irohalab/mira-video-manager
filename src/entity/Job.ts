@@ -47,9 +47,10 @@ export class Job {
 
     @Property({
         type: JsonType,
-        columnType: 'jsonb'
+        columnType: 'jsonb',
+        nullable: true
     })
-    public actionMap: ActionMap;
+    public actionMap: ActionMap | null;
 
     @Enum(() => JobStatus)
     public status: JobStatus = JobStatus.Queueing;

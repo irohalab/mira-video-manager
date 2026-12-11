@@ -34,7 +34,7 @@ const CODE_NAME_EXT_MAPPING = {
     subrip: '.srt',
     webvtt: '.vtt',
     dvd_subtitle: '.sub',
-    mov_text: '.txt',
+    mov_text: '.srt',
     ssa: '.ssa',
     pgs: '.sup',
     dvb_subtitle: '.dvb',
@@ -54,7 +54,7 @@ export class SubtitleExtractor implements Extractor {
         this.inputPath = this.action.videoFilePath;
     }
     public async extractCMD(): Promise<string[] | null> {
-        let {propertyName, propertyValueRegex} = this.action.extraData as ExtraData;
+        let {propertyName, propertyValueRegex} = (this.action.extraData || {}) as ExtraData;
         if (!propertyName || !propertyValueRegex) {
             propertyName = DEFAULT_PROPERTY;
             propertyValueRegex = DEFAULT_PROPERTY_VALUE_REGEX;
@@ -74,13 +74,13 @@ export class SubtitleExtractor implements Extractor {
                     subCount++;
                     let prop = info;
                     for (const p of pvNamePaths) {
-                        prop = prop[p];
-                        if (!prop) {
+                        prop = prop?.[p];
+                        if (prop === undefined || prop === null) {
                             break;
                         }
                     }
-                    if (typeof(prop) === 'string') {
-                        if (pvRegExp.test(prop)) {
+                    if (typeof(prop) === 'string' || typeof(prop) === 'number') {
+                        if (pvRegExp.test(String(prop))) {
                             trackId = i;
                             break;
                         }

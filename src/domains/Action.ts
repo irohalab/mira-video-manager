@@ -1,5 +1,5 @@
 /*
- * Copyright 2022 IROHA LAB
+ * Copyright 2026 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@
 
 import { ActionType } from "./ActionType";
 import { nanoid } from 'nanoid';
+import { OutputArtifactMeta } from './OutputArtifactMeta';
 
 export class Action {
     public id: string = nanoid(4);
@@ -25,4 +26,5 @@ export class Action {
     public downstreamIds: string[] = [];
     // optional, for vertex to determine the outputPath
     public outputFilename: string;
+    public outputArtifact?: OutputArtifactMeta;
 }

@@ -24,11 +24,17 @@ import { ActionType } from '../domains/ActionType';
 import { FileExtractor } from './extractors/FileExtractor';
 import { SubtitleExtractor } from './extractors/SubtitleExtractor';
 import { AudioExtractor } from './extractors/AudioExtractor';
+import { FontAttachmentExtractor } from './extractors/FontAttachmentExtractor';
+import { TYPES } from '@irohalab/mira-shared';
+import { ConfigManager } from '../utils/ConfigManager';
 import pino from 'pino';
 
 export type ExtractorInitiator = (vertex: Vertex, logger: (log: string, severity: pino.Level) => void) => Extractor;
 
 export function ExtractorFactory(context: interfaces.Context): ExtractorInitiator {
+    const fontsDir = context.container.isBound(TYPES.ConfigManager)
+        ? context.container.get<ConfigManager>(TYPES.ConfigManager).fontsDir()
+        : '';
     return (vertex: Vertex, logger: ExtractorLogger) => {
         assert(vertex.actionType === ActionType.Extract, "action must be ExtractAction");
         const action = vertex.action as ExtractAction;
@@ -41,6 +47,8 @@ export function ExtractorFactory(context: interfaces.Context): ExtractorInitiato
                 return new SubtitleExtractor(vertex, logger);
             case AudioExtractor.Id:
                 return new AudioExtractor(vertex, logger);
+            case FontAttachmentExtractor.Id:
+                return new FontAttachmentExtractor(vertex, logger, fontsDir);
             default:
                 throw new Error('No Extractor found for Id ' + action.extractorId);
         }

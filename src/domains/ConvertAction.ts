@@ -1,5 +1,5 @@
 /*
- * Copyright 2023 IROHA LAB
+ * Copyright 2026 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,6 +17,8 @@
 import { Action } from "./Action";
 import { ActionType } from './ActionType';
 
+export type ConvertInputRole = 'video' | 'audio' | 'subtitle' | 'fonts';
+
 /**
  * ConvertAction takes output from upstream actions and convert the file defined with profile.
  * This action cannot be input action(entry stream)
@@ -26,6 +28,11 @@ export class ConvertAction extends Action {
     public profileExtraData: any;
     public type = ActionType.Convert;
     /**
+     * Explicit mapping from role ('video' | 'audio' | 'subtitle' | 'fonts') to upstream action.id.
+     * Falls back to legacy extractorId/actionType inference when omitted.
+     */
+    public inputBindings?: { [role in ConvertInputRole]?: string };
+    /**
      * force ffmpeg to use the font in subtitles filter as default style, it will add force_style='Fontname={forceFontName}'
      * If this will is null or empty, then force_style will not be added.
      */
@@ -34,4 +41,5 @@ export class ConvertAction extends Action {
     public videoFilePath?: string;
     public audioFilePath?: string;
     public subtitlePath?: string;
+    public fontsDirPath?: string;
 }

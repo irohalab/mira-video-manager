@@ -38,8 +38,9 @@ import { ActionType } from '../domains/ActionType';
 import { DefaultExtractor } from './extractors/DefaultExtractor';
 import { AudioExtractor } from './extractors/AudioExtractor';
 import { FileExtractor } from './extractors/FileExtractor';
+import { FontAttachmentExtractor } from './extractors/FontAttachmentExtractor';
 import { SubtitleExtractor } from './extractors/SubtitleExtractor';
-import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'fs/promises';
 import { JobMessage } from '../domains/JobMessage';
 import { getStreamsWithFfprobe } from '../utils/VideoProber';
 
@@ -176,3 +177,78 @@ test('DefaultExtractor extract ass from mkv', async t => {
     });
     t.true(await t.context.container.get(FileManageService).checkExists(basename(path), job.id));
 });
+
+test('SubtitleExtractor supports exact numeric stream index selection and WebVTT conversion', async t => {
+    const streams = await getStreamsWithFfprobe(join(tempDir, multiTrackFile));
+    const engSub = streams.find((s) => s.codec_type === 'subtitle' && s.tags?.language === 'eng');
+    t.truthy(engSub);
+
+    const path = await extract(t.context.container, multiTrackJob(), {
+        extractorId: SubtitleExtractor.Id,
+        extractTarget: ExtractTarget.Subtitle,
+        outputExtname: 'en.vtt',
+        extraData: { propertyName: 'index', propertyValueRegex: `^${engSub.index}$` }
+    });
+    t.true(path.endsWith('.en.vtt'));
+    const text = await readFile(path, 'utf8');
+    t.true(text.startsWith('WEBVTT'));
+    t.regex(text, /English captions/);
+});
+
+test('FontAttachmentExtractor extracts muxed MKV font attachments into a job-local fonts directory', async t => {
+    const mkvWithFont = join(tempDir, 'font-attached.mkv');
+    const fontPath = join(projectRoot, 'fonts/華康蚪風體.TTF');
+    await promisify(execFile)('ffmpeg', [
+        '-v', 'error',
+        '-f', 'lavfi', '-i', 'color=black:s=160x90:r=5:d=1',
+        '-f', 'lavfi', '-i', 'sine=duration=1',
+        '-attach', fontPath,
+        '-metadata:s:t:0', 'mimetype=font/ttf',
+        '-metadata:s:t:0', 'filename=CustomFansubFont.ttf',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac',
+        mkvWithFont
+    ]);
+
+    const job = prepareJobMessage('font-attached.mkv');
+    job.videoFile.fileLocalPath = mkvWithFont;
+
+    const fontsDirOut = await extract(t.context.container, job, {
+        extractorId: FontAttachmentExtractor.Id,
+        extractFrom: ExtractSource.VideoFile,
+        extractTarget: ExtractTarget.FontAttachments
+    });
+    const extractedFiles = await readdir(fontsDirOut);
+    t.true(extractedFiles.includes('CustomFansubFont.ttf'));
+});
+
+test('SubtitleExtractor extracts embedded MP4 mov_text subtitle stream as .srt', async t => {
+    const mp4WithMovText = join(tempDir, 'softsub.mp4');
+    const chsSrt = join(tempDir, 'chs.srt');
+    await writeFile(chsSrt, '1\n00:00:00,000 --> 00:00:01,000\n简体中文 MP4 内封字幕\n', 'utf8');
+    await promisify(execFile)('ffmpeg', [
+        '-v', 'error',
+        '-f', 'lavfi', '-i', 'color=black:s=160x90:r=5:d=1',
+        '-f', 'lavfi', '-i', 'sine=duration=1',
+        '-i', chsSrt,
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac',
+        '-c:s', 'mov_text',
+        '-metadata:s:s:0', 'language=zho',
+        '-movflags', '+faststart',
+        mp4WithMovText
+    ]);
+
+    const job = prepareJobMessage('softsub.mp4');
+    job.videoFile.fileLocalPath = mp4WithMovText;
+
+    const extractedSubPath = await extract(t.context.container, job, {
+        extractorId: SubtitleExtractor.Id,
+        extractFrom: ExtractSource.VideoFile,
+        extractTarget: ExtractTarget.Subtitle,
+        extraData: { propertyName: 'tags.language', propertyValueRegex: '(zh|zho|chi)' }
+    });
+    t.is(extname(extractedSubPath), '.srt');
+    t.regex(await readFile(extractedSubPath, 'utf8'), /简体中文 MP4 内封字幕/);
+});
+

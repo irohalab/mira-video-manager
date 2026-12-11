@@ -223,6 +223,42 @@ test('VideoStream and AudioStream enforce pixel-format, bit-depth, and null-stre
     t.is(emptyVideo.getWidth(), 0);
     t.is(emptyVideo.getHeight(), 0);
     t.false(new AudioStream(null).isPlayable());
+
+    // Universal 2026 browser/mobile AAC profiles, mono/stereo channels, <= 48kHz sample rates
+    t.true(new AudioStream({
+        index: 1, codec_type: 'audio', codec_name: 'aac',
+        profile: 'LC', channels: 2, sample_rate: '44100'
+    }).isPlayable());
+    t.true(new AudioStream({
+        index: 1, codec_type: 'audio', codec_name: 'aac',
+        profile: 'HE-AAC', channels: 2, sample_rate: '48000'
+    }).isPlayable());
+    t.true(new AudioStream({
+        index: 1, codec_type: 'audio', codec_name: 'aac',
+        profile: 'HE-AACv2', channels: 1, sample_rate: '24000'
+    }).isPlayable());
+
+    // Incompatible AAC profiles (xHE-AAC, AAC-LD/ELD, Main, LTP), multichannel (>2ch), or >48kHz sample rate
+    t.false(new AudioStream({
+        index: 1, codec_type: 'audio', codec_name: 'aac',
+        profile: 'xHE-AAC', channels: 2, sample_rate: '48000'
+    }).isPlayable());
+    t.false(new AudioStream({
+        index: 1, codec_type: 'audio', codec_name: 'aac',
+        profile: 'ELD', channels: 2, sample_rate: '48000'
+    }).isPlayable());
+    t.false(new AudioStream({
+        index: 1, codec_type: 'audio', codec_name: 'aac',
+        profile: 'Main', channels: 2, sample_rate: '44100'
+    }).isPlayable());
+    t.false(new AudioStream({
+        index: 1, codec_type: 'audio', codec_name: 'aac',
+        profile: 'LC', channels: 6, sample_rate: '48000'
+    }).isPlayable());
+    t.false(new AudioStream({
+        index: 1, codec_type: 'audio', codec_name: 'aac',
+        profile: 'LC', channels: 2, sample_rate: '96000'
+    }).isPlayable());
 });
 
 test('probeMedia and getStreamsWithFfprobe reject with Error instances on missing or invalid files', async t => {

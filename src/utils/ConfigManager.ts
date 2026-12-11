@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { s3PublicConfig, WebServerConfig } from '../TYPES';
+import { LlmConfig, s3PublicConfig, WebServerConfig } from '../TYPES';
 import { BaseConfigManager } from '@irohalab/mira-shared';
 import { S3ClientConfig } from '@aws-sdk/client-s3';
 
@@ -85,4 +85,9 @@ export interface ConfigManager extends BaseConfigManager {
      * bucket to store processed files.
      */
     s3publicConfig(): s3PublicConfig;
+
+    /**
+     * LLM configuration for Agent-mode planning and translation.
+     */
+    llmConfig(): LlmConfig;
 }

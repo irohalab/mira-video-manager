@@ -91,6 +91,15 @@ test('upload sets ContentType and target bucket for video, subtitle, and image f
         t.is(sentCommands[1].input.ContentType, 'video/mp4');
         t.is(sentCommands[2].input.Bucket, 'public-images');
         t.is(sentCommands[2].input.ContentType, 'image/png');
+
+        // Prefixing with vertex.id prevents S3 key collisions for external subtitles while avoiding duplicate prefixes
+        const unprefixedSubUri = await s3Service.upload(vttPath, 'subtitle', 'vx-uuid-1');
+        const alreadyPrefixedPath = join(tempDir, 'vx-uuid-1.mp4');
+        await writeFile(alreadyPrefixedPath, Buffer.from([0x00, 0x00, 0x00, 0x18]));
+        const alreadyPrefixedUri = await s3Service.upload(alreadyPrefixedPath, 'video', 'vx-uuid-1');
+
+        t.is(unprefixedSubUri, 's3://public-videos/vx-uuid-1-sub.zh.vtt');
+        t.is(alreadyPrefixedUri, 's3://public-videos/vx-uuid-1.mp4');
     } finally {
         await rm(tempDir, { recursive: true, force: true });
     }

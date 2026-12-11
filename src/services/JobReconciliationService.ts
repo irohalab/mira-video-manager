@@ -29,9 +29,12 @@ import { randomUUID } from 'crypto';
 import { DatabaseService } from './DatabaseService';
 import { ConfigManager } from '../utils/ConfigManager';
 import { Job } from '../entity/Job';
+import { Vertex } from '../entity/Vertex';
+import { OutputArtifactMeta } from '../domains/OutputArtifactMeta';
 import { JobType } from '../domains/JobType';
 import { getStdLogger } from '../utils/Logger';
 import { VIDEO_COMPLETE_KEY } from '../TYPES';
+import { S3Service } from './S3Service';
 
 const logger = getStdLogger();
 
@@ -87,13 +90,13 @@ export class JobReconciliationService {
                 }
                 seenVideoIds.add(videoId);
                 const outputVertices = await vertexRepo.getOutputVertices(job.id);
-                const outputPathList = outputVertices.map(vx => vx.outputPath).filter(p => !!p);
-                if (outputPathList.length === 0 || !job.metadata) {
+                const validVertices = outputVertices.filter(vx => !!vx.outputPath);
+                if (validVertices.length === 0 || !job.metadata) {
                     logger.warn(`Skip reconciliation for job ${job.id}: no output files or metadata`);
                     result.skipped++;
                     continue;
                 }
-                const msg = this.buildVideoManagerMessage(job, outputPathList);
+                const msg = this.buildVideoManagerMessage(job, validVertices);
                 const routingKey = this._configManager.storageType() === 'S3' ? VIDEO_COMPLETE_KEY : VIDEO_MANAGER_GENERAL;
                 const published = await this._mqService.publish(VIDEO_MANAGER_EXCHANGE, routingKey, msg);
                 if (published) {
@@ -118,10 +121,16 @@ export class JobReconciliationService {
      * reconstructed deterministically (no re-upload to S3), matching the URIs
      * produced by JobExecutor.notifyFinished.
      */
-    private buildVideoManagerMessage(job: Job, outputPathList: string[]): VideoManagerMessage {
+    private buildVideoManagerMessage(job: Job, outputVertices: Vertex[]): VideoManagerMessage {
         const msg = new VideoManagerMessage();
         msg.id = randomUUID();
-        msg.processedFiles = outputPathList.map((outputPath) => this.toRemoteFile(outputPath, 'video', job.jobMessageId));
+        msg.processedFiles = outputVertices.map((vx) => {
+            const rf = this.toRemoteFile(vx.outputPath, 'video', job.jobMessageId, vx.id) as RemoteFile & { artifactMeta?: OutputArtifactMeta };
+            if (vx.action?.outputArtifact) {
+                rf.artifactMeta = { ...vx.action.outputArtifact };
+            }
+            return rf;
+        });
 
         const thumbnailPath = this.toRemoteFile(job.metadata.thumbnailPath, 'image', job.jobMessageId);
         const keyframeImagePathList = (job.metadata.keyframeImagePathList || [])
@@ -136,7 +145,7 @@ export class JobReconciliationService {
         return msg;
     }
 
-    private toRemoteFile(localPath: string, fileType: 'image'|'video', jobMessageId: string): RemoteFile {
+    private toRemoteFile(localPath: string, fileType: 'image'|'video', jobMessageId: string, keyPrefix?: string): RemoteFile {
         const remoteFile = new RemoteFile();
         remoteFile.filename = basename(localPath);
         remoteFile.fileLocalPath = localPath;
@@ -147,7 +156,8 @@ export class JobReconciliationService {
             } else {
                 bucket = this._configManager.s3publicConfig().videoBucket;
             }
-            remoteFile.fileUri = `s3://${bucket}/${remoteFile.filename}`;
+            const s3Key = S3Service.buildObjectKey(localPath, keyPrefix);
+            remoteFile.fileUri = `s3://${bucket}/${s3Key}`;
         } else {
             remoteFile.fileUri = this._configManager.getFileUrl(remoteFile.filename, jobMessageId);
         }

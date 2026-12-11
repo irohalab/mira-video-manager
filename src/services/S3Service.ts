@@ -126,6 +126,14 @@ export class S3Service {
         return MIME_TYPES_BY_EXT[ext] || 'application/octet-stream';
     }
 
+    public static buildObjectKey(localFilePath: string, keyPrefix?: string): string {
+        const fileBase = basename(localFilePath);
+        if (keyPrefix && !fileBase.startsWith(keyPrefix)) {
+            return `${keyPrefix}-${fileBase}`;
+        }
+        return fileBase;
+    }
+
     public async ensureBuckets(): Promise<void> {
         if (this.configManager.storageType() !== 'S3') {
             return null;
@@ -135,7 +143,7 @@ export class S3Service {
         await this.ensureBucket(imageBucket);
     }
 
-    public async upload(localFilePath: string, fileType: S3UploadFileType): Promise<string> {
+    public async upload(localFilePath: string, fileType: S3UploadFileType, keyPrefix?: string): Promise<string> {
         if (this.configManager.storageType() !== 'S3') {
             return null;
         }
@@ -148,7 +156,7 @@ export class S3Service {
             throw new Error('Unsupported fileType : ' + fileType);
         }
 
-        const s3Key = basename(localFilePath);
+        const s3Key = S3Service.buildObjectKey(localFilePath, keyPrefix);
         const contentType = S3Service.getContentType(localFilePath);
 
         try {

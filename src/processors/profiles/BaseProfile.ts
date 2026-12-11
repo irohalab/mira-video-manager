@@ -1,5 +1,5 @@
 /*
- * Copyright 2023 IROHA LAB
+ * Copyright 2026 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -44,12 +44,15 @@ export abstract class BaseProfile {
             cmd = cmd.concat(['-i', this.action.audioFilePath]);
         }
         if (this.action.subtitlePath) {
-            if (this.fontsDir) {
+            const effectiveFontsDir = this.action.fontsDirPath || this.fontsDir;
+            if (effectiveFontsDir) {
                 if (this.action.forceFontName) {
-                    cmd = cmd.concat(['-vf', `subtitles='${this.action.subtitlePath}':fontsdir='${this.fontsDir}':force_style='Fontname=${this.action.forceFontName}'`]);
+                    cmd = cmd.concat(['-vf', `subtitles='${this.action.subtitlePath}':fontsdir='${effectiveFontsDir}':force_style='Fontname=${this.action.forceFontName}'`]);
                 } else {
-                    cmd = cmd.concat(['-vf', `subtitles='${this.action.subtitlePath}':fontsdir='${this.fontsDir}'`]);
+                    cmd = cmd.concat(['-vf', `subtitles='${this.action.subtitlePath}':fontsdir='${effectiveFontsDir}'`]);
                 }
+            } else if (this.action.forceFontName) {
+                cmd = cmd.concat(['-vf', `subtitles='${this.action.subtitlePath}':force_style='Fontname=${this.action.forceFontName}'`]);
             } else {
                 cmd = cmd.concat(['-vf', `subtitles='${this.action.subtitlePath}'`]);
             }

@@ -56,7 +56,18 @@ If there is only one audio stream the _preferredTrack is ignored
    5. Image Subtitle (`image_subtitle`): burn an embedded image-based subtitle stream (e.g. `hdmv_pgs_subtitle`, `dvd_subtitle`, `dvb_subtitle`, `xsub`) directly from the input video container into H.264 (`yuv420p`) video using FFmpeg's `overlay=eof_action=pass` filter—no separate `Subtitle` extract action is needed. Copies the mapped audio stream if it is already AAC (`-c:a copy`), or encodes it to AAC (`-c:a aac`) otherwise (using upstream extracted audio if connected, or the selected/default audio stream from the video container). `profileExtraData` accepts `{ propertyName, propertyValueRegex, selectDefault, audioPropertyName, audioPropertyValueRegex, audioSelectDefault }`:
       - Subtitle selection (`propertyName`, `propertyValueRegex`, `selectDefault`) matches `ffprobe` subtitle stream fields (for example `{ "propertyName": "tags.title", "propertyValueRegex": "简体" }`), defaulting to `tags.language` matching `(chinese|zh|chi|zho|chs|cht)` (or the single image subtitle track when only one exists).
       - Audio selection (`audioPropertyName`, `audioPropertyValueRegex`, `audioSelectDefault`) matches `ffprobe` audio stream fields when multiple audio streams exist (falling back to the single audio track when only one exists, or throwing if multiple audio streams exist and none match). When `audioPropertyName` / `audioPropertyValueRegex` are omitted, the `disposition.default === 1` audio track is used, falling back to the first audio stream.
-   6. Custom: accept user defined **ffmpeg** command line arguments
+   6. Structured (`structured`): parameterized Tier-1 FFmpeg profile accepting `{ video?: { codec?: 'copy' | 'h264', streamIndex?: number, crf?: number, preset?: 'veryfast' | 'fast' | 'medium' | 'slow', maxHeight?: number, deinterlace?: boolean, tonemapHdrToSdr?: boolean }, audio?: { codec?: 'copy' | 'aac', streamIndex?: number, downmixStereo?: boolean, sampleRate?: number, bitrateKbps?: number }, subtitle?: { burnIn?: boolean, forceFontName?: string } }` on `profileExtraData`.
 2. Merge Action: Can merge last output or video file with any other file (usually subtitle file) in the otherFiles of the torrent.
 **WIP**
+
+## Agent Mode (`useAgent = true`)
+
+Instead of a static `actions` graph, a rule can set `useAgent = true` with an `agentConfig` object (`actions` is stored as `null`):
+- `requirement` (optional string): Natural-language conversion notes or release overrides.
+- `targetSubtitleLanguage` (optional string): Optional subtitle language override (e.g. `zh-Hant`, `ja`, `en`). When omitted, defaults to Chinese with **Simplified Chinese > Traditional Chinese** priority.
+- `subtitleRequired` (optional boolean): When `true`, even 0-subtitle files fail immediately (`MISSING_REQUIRED_STREAM`) if no subtitle stream/file is present.
+- `preferredAudioLanguage` (optional string): Preferred audio language tag (e.g. `ja`, `jpn`).
+
+By default, all source subtitles (embedded `.ass`/`.ssa`/`.srt`/`mov_text`/PGS or external subtitle files in `otherFiles`/archives) are **burned into the `.mp4` video** on `JobExecutor`; external `.srt`/`.vtt` outputs are reserved exclusively for future AI-translated subtitles. When `useAgent = true` matches a download, `JobScheduler` dispatches a `NORMAL_JOB` to `JobExecutor`, which downloads the media first, runs `ConversionPlanningAgent` (including a 5-second `ffmpeg` dry-run and mandatory post-conversion `Validate`), persists the compiled `ActionMap`, and executes the resulting vertices.
+
 

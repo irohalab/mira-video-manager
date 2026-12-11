@@ -23,7 +23,7 @@ import { mkdir, readFile, stat, writeFile } from 'fs/promises';
 import { injectable } from 'inversify';
 import { readFileSync } from 'fs';
 import { load as loadYaml } from 'js-yaml';
-import { s3PublicConfig, WebServerConfig } from "../TYPES";
+import { LlmConfig, LlmReasoningEffort, LlmWireApi, s3PublicConfig, WebServerConfig } from "../TYPES";
 import { MikroORMOptions, NamingStrategy } from '@mikro-orm/core';
 import { PostgreSqlDriver, SqlEntityManager } from '@mikro-orm/postgresql';
 import { MiraNamingStrategy, ORMConfig } from '@irohalab/mira-shared';
@@ -63,6 +63,7 @@ type AppConfg = {
     storage_type: 'S3' | 'Filesystem';
     s3_config: S3ClientConfig;
     s3PublicConfig: s3PublicConfig;
+    llm?: Partial<LlmConfig>;
 };
 
 const CWD_PATTERN = /\${cwd}/;
@@ -271,5 +272,29 @@ export class ConfigManagerImpl implements ConfigManager {
 
     public albireoRPCUrl(): string {
         return this._config.albireoRPC;
+    }
+
+    public llmConfig(): LlmConfig {
+        const raw = this._config.llm || {};
+        const wireApi = (process.env.LLM_WIRE_API || raw.wireApi || 'auto') as LlmWireApi;
+        const reasoningEffortRaw = process.env.LLM_REASONING_EFFORT || raw.reasoningEffort;
+        return {
+            apiBaseUrl: process.env.LLM_API_BASE_URL || raw.apiBaseUrl || 'https://api.openai.com/v1',
+            apiKey: process.env.LLM_API_KEY
+                || process.env.AZURE_OPENAI_API_KEY
+                || process.env.OPENAI_API_KEY
+                || raw.apiKey
+                || '',
+            planningModel: process.env.LLM_PLANNING_MODEL || raw.planningModel || 'gpt-6-luna',
+            translationModel: process.env.LLM_TRANSLATION_MODEL || raw.translationModel || 'gpt-6-luna',
+            wireApi,
+            ...(reasoningEffortRaw ? { reasoningEffort: reasoningEffortRaw as LlmReasoningEffort } : {}),
+            planningTimeoutMs: raw.planningTimeoutMs ?? 60000,
+            maxPlanningTurns: raw.maxPlanningTurns ?? 6,
+            maxDryRunFailures: raw.maxDryRunFailures ?? 3,
+            requestTimeoutMs: raw.requestTimeoutMs ?? 30000,
+            maxRetries: raw.maxRetries ?? 2,
+            agentExtraJobProcessMinutes: raw.agentExtraJobProcessMinutes ?? 15
+        };
     }
 }

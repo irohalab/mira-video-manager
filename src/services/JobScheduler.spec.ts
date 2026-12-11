@@ -85,5 +85,98 @@ test('reuse and clean up a local video while matching metadata rules', async t =
     t.is(savedJobs.length, 1);
     t.is(savedJobs[0].jobMessage.jobType, JobType.NORMAL_JOB);
     t.is(savedJobs[0].jobMessage.actions, selectedActions);
+    t.false(savedJobs[0].jobMessage.useAgent);
     t.is(publishedMessages.length, 1);
+});
+
+test('dispatches NORMAL_JOB with useAgent=true, agentConfig, and actions=null when agent rule matches', async t => {
+    const agentRule = new VideoProcessRule();
+    agentRule.useAgent = true;
+    agentRule.actions = null;
+    agentRule.agentConfig = {
+        requirement: 'Convert with Simplified Chinese subtitles',
+        targetSubtitleLanguage: 'zh-Hans',
+        subtitleRequired: true
+    };
+    const savedJobs: any[] = [];
+    const published: { key: string; msg: any }[] = [];
+    const scheduler = new JobScheduler(
+        {} as any,
+        {
+            getVideoProcessRuleRepository: () => ({
+                findByBangumiId: async () => [agentRule]
+            }),
+            getJobRepository: () => ({
+                save: async (job: any) => savedJobs.push(job)
+            })
+        } as any,
+        { capture: () => undefined } as any,
+        {} as any,
+        {
+            publish: async (_exchange: string, key: string, msg: any) => {
+                published.push({ key, msg });
+            }
+        } as any
+    );
+
+    const message = new DownloadMQMessage();
+    message.id = 'dl-agent-1';
+    message.bangumiId = 'bgm-agent';
+    message.downloadManagerId = 'dm-1';
+    message.videoId = 'vid-1';
+    message.videoFile = Object.assign(new RemoteFile(), { filename: 'ep01.mkv', fileUri: 's3://dl/ep01.mkv' });
+    message.otherFiles = [];
+
+    await (scheduler as any).onDownloadMessage(message);
+
+    t.is(savedJobs.length, 1);
+    t.is(savedJobs[0].actionMap, null);
+    t.is(savedJobs[0].jobMessage.jobType, JobType.NORMAL_JOB);
+    t.true(savedJobs[0].jobMessage.useAgent);
+    t.is(savedJobs[0].jobMessage.actions, null);
+    t.deepEqual(savedJobs[0].jobMessage.agentConfig, agentRule.agentConfig);
+    t.is(published.length, 1);
+    t.is(published[0].key, 'normal_job');
+});
+
+test('doCheckJobStatus grants agentExtraJobProcessMinutes grace time to running agent jobs', async t => {
+    const now = Date.now();
+    const recentAgentJob = {
+        id: 'job-agent-within-grace',
+        startTime: new Date(now - 15 * 60 * 1000),
+        jobMessage: { id: 'm1', useAgent: true }
+    };
+    const expiredStaticJob = {
+        id: 'job-static-expired',
+        startTime: new Date(now - 15 * 60 * 1000),
+        jobMessage: { id: 'm2', useAgent: false, actions: { a: {} } }
+    };
+    const canceledJobIds: string[] = [];
+    const savedNewJobs: any[] = [];
+    const scheduler = new JobScheduler(
+        {
+            maxJobProcessTime: () => 10,
+            llmConfig: () => ({ agentExtraJobProcessMinutes: 15 })
+        } as any,
+        {
+            getJobRepository: () => ({
+                getUnfinishedJobs: async () => [recentAgentJob, expiredStaticJob],
+                save: async (job: any) => savedNewJobs.push(job)
+            })
+        } as any,
+        { capture: () => undefined } as any,
+        {} as any,
+        {
+            publish: async (_ex: string, _key: string, payload: any) => {
+                if (payload.command === 'cancel') {
+                    canceledJobIds.push(payload.jobId);
+                }
+            }
+        } as any
+    );
+    (scheduler as any)._cancelGraceDelayMs = 1;
+    await (scheduler as any).doCheckJobStatus();
+
+    t.deepEqual(canceledJobIds, ['job-static-expired']);
+    t.is(savedNewJobs.length, 1);
 });
