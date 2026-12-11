@@ -24,13 +24,13 @@ import { MediaContainer } from '../utils/Runtime/MediaContainer';
 import { VideoStream } from '../utils/Runtime/VideoStream';
 import { AudioStream } from '../utils/Runtime/AudioStream';
 import { inject, injectable, optional } from 'inversify';
-import { access, rename } from 'fs/promises';
+import { access, copyFile, link, rename, rm } from 'fs/promises';
 import { TYPES } from '@irohalab/mira-shared';
 import { DatabaseService } from '../services/DatabaseService';
 
 @injectable()
 export class LocalVideoValidateProcessor implements VideoProcessor {
-    private _controller: AbortController | null = null;
+    private _controller: AbortController = new AbortController();
     private _logHandler: ((logChunk: string, ch: ('stdout' | 'stderr')) => void) | null = null;
 
     constructor(
@@ -53,6 +53,7 @@ export class LocalVideoValidateProcessor implements VideoProcessor {
     }
 
     public async prepare(jobMessage: JobMessage, vertex: Vertex): Promise<void> {
+        this._controller = new AbortController();
         const action = vertex.action as ValidateAction;
         if (vertex.upstreamVertexIds && vertex.upstreamVertexIds.length > 0) {
             if (vertex.upstreamVertexIds.length > 1) {
@@ -161,8 +162,27 @@ export class LocalVideoValidateProcessor implements VideoProcessor {
             throw new Error(`Video validation failed: ${reasons.join('; ')}${compatibleSuffix}`);
         }
 
+        if (this._controller.signal.aborted) {
+            return vertex.outputPath;
+        }
+
         if (inputPath !== vertex.outputPath) {
-            await rename(inputPath, vertex.outputPath);
+            const isPostConversion = Boolean(vertex.upstreamVertexIds && vertex.upstreamVertexIds.length > 0);
+            if (isPostConversion) {
+                // Preserve the finished upstream Convert output so pause/resume cleanup on this
+                // Validate vertex never deletes the upstream artifact.
+                await rm(vertex.outputPath, { force: true });
+                try {
+                    await link(inputPath, vertex.outputPath);
+                } catch {
+                    await copyFile(inputPath, vertex.outputPath);
+                }
+                if (this._controller.signal.aborted) {
+                    await rm(vertex.outputPath, { force: true });
+                }
+            } else {
+                await rename(inputPath, vertex.outputPath);
+            }
         }
         return vertex.outputPath;
     }

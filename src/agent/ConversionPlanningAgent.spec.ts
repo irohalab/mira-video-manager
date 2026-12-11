@@ -188,6 +188,11 @@ test('PlanGraphCompiler compiles fan-in hardsub DAG, appends post-Validate, and 
         clientPlayable: true
     });
 
+    // Standalone validate defaults requireStreamable to true in Agent mode
+    const standaloneVal = compilePlanToActionMap([{ id: 'v_val', type: 'validate' }]);
+    t.true(standaloneVal.valid);
+    t.true((standaloneVal.actionMap!.v_val as ValidateAction).requireStreamable);
+
     // Reject standalone external source subtitle extract (external subtitle output is reserved for AI translation)
     const badExternalSourceSub = compilePlanToActionMap([
         { id: 'v_val', type: 'validate' },
@@ -1064,5 +1069,134 @@ test('ConversionPlanningAgent enforces stream-copy profiles (video_only over def
     t.is(dryRun51DefaultRes.stage, 'dry_run');
     t.true(dryRun51DefaultRes.errors[0].includes('downmixStereo=true'));
     t.is((plan51.actionMap.v_conv as ConvertAction).profile, 'structured');
+
+    // container_only and sound_only pass faststart streamability dry-run on playable H.264 MKV,
+    // standalone validate rejects non-faststart MP4, and subtitleRequired=true rejects 0-sub passthrough
+    const mkvH264Aac = join(tempDir, 'ep09-h264-aac.mkv');
+    const nonFaststartMp4 = join(tempDir, 'ep09-nonfaststart.mp4');
+    await exec('ffmpeg', [
+        '-y', '-v', 'error',
+        '-f', 'lavfi', '-i', 'color=navy:s=160x120:r=10:d=1.2',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100:d=1.2',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-ac', '2',
+        mkvH264Aac
+    ]);
+    await exec('ffmpeg', [
+        '-y', '-v', 'error',
+        '-f', 'lavfi', '-i', 'color=navy:s=160x120:r=10:d=1.2',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100:d=1.2',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-ac', '2',
+        nonFaststartMp4
+    ]);
+
+    let nonFaststartValRes: any;
+    const remuxAgent = createAgentWithScriptedLlm([
+        () => ({
+            content: null,
+            toolCalls: [{
+                id: 'nf1',
+                name: 'compile_and_dry_run_plan',
+                arguments: { nodes: [{ id: 'v_val', type: 'validate' }] }
+            }]
+        }),
+        (req) => {
+            nonFaststartValRes = JSON.parse(req.messages.find((m) => m.toolCallId === 'nf1')!.content!);
+            return {
+                content: null,
+                toolCalls: [{
+                    id: 'nf2',
+                    name: 'compile_and_dry_run_plan',
+                    arguments: {
+                        nodes: [
+                            { id: 'v_ext', type: 'extract', params: { extractorId: 'File', extractFrom: 'VideoFile', extractTarget: 'KeepContainer' } },
+                            { id: 'v_conv', type: 'convert', inputs: [{ role: 'video', fromNodeId: 'v_ext' }], params: { profile: 'container_only' } }
+                        ]
+                    }
+                }]
+            };
+        },
+        () => ({ content: 'Remuxed non-faststart MP4 via container_only.', toolCalls: [] })
+    ]);
+    const remuxPlan = await remuxAgent.plan({
+        jobMessage: msg,
+        videoLocalPath: nonFaststartMp4,
+        otherLocalPaths: []
+    });
+    t.false(nonFaststartValRes.valid);
+    t.true(nonFaststartValRes.errors[0].includes('not faststart'));
+    t.is((remuxPlan.actionMap.v_conv as ConvertAction).profile, 'container_only');
+
+    // subtitleRequired=true on 0-subtitle playable MP4 deterministically throws MISSING_REQUIRED_STREAM
+    const subReqMsg = new JobMessage();
+    subReqMsg.id = 'msg-subreq';
+    subReqMsg.jobId = 'job-subreq';
+    subReqMsg.useAgent = true;
+    subReqMsg.agentConfig = { subtitleRequired: true };
+    subReqMsg.videoFile = Object.assign(new RemoteFile(), { filename: 'already-playable.mp4' });
+    const naughtySubReqAgent = createAgentWithScriptedLlm([
+        () => ({
+            content: null,
+            toolCalls: [{
+                id: 'sr1',
+                name: 'compile_and_dry_run_plan',
+                arguments: { nodes: [{ id: 'v_val', type: 'validate' }] }
+            }]
+        })
+    ]);
+    const subReqErr = await t.throwsAsync(
+        () => naughtySubReqAgent.plan({
+            jobMessage: subReqMsg,
+            videoLocalPath: playableMp4,
+            otherLocalPaths: []
+        }),
+        { instanceOf: AgentPlanningError }
+    );
+    t.is((subReqErr as AgentPlanningError).code, 'MISSING_REQUIRED_STREAM');
+
+    // subtitleRequired=true when subtitles DO exist rejects a subtitle-less convert plan at compile stage
+    let missingSubCompileRes: any;
+    const mkvSubReqAgent = createAgentWithScriptedLlm([
+        () => ({
+            content: null,
+            toolCalls: [{
+                id: 'msr1',
+                name: 'compile_and_dry_run_plan',
+                arguments: {
+                    nodes: [
+                        { id: 'v_ext', type: 'extract', params: { extractorId: 'File', extractFrom: 'VideoFile', extractTarget: 'KeepContainer' } },
+                        { id: 'v_conv', type: 'convert', inputs: [{ role: 'video', fromNodeId: 'v_ext' }], params: { profile: 'video_only' } }
+                    ]
+                }
+            }]
+        }),
+        (req) => {
+            missingSubCompileRes = JSON.parse(req.messages.find((m) => m.toolCallId === 'msr1')!.content!);
+            return {
+                content: null,
+                toolCalls: [{
+                    id: 'msr2',
+                    name: 'compile_and_dry_run_plan',
+                    arguments: {
+                        nodes: [
+                            { id: 'v_ext', type: 'extract', params: { extractorId: 'File', extractFrom: 'VideoFile', extractTarget: 'KeepContainer' } },
+                            { id: 's_ext', type: 'extract', params: { extractorId: 'Subtitle', extractFrom: 'VideoFile', extractTarget: 'Subtitle', extraData: { propertyName: 'index', propertyValueRegex: '^2$' } } },
+                            { id: 'v_conv', type: 'convert', inputs: [{ role: 'video', fromNodeId: 'v_ext' }, { role: 'subtitle', fromNodeId: 's_ext' }], params: { profile: 'video_only' } }
+                        ]
+                    }
+                }]
+            };
+        },
+        () => ({ content: 'Burned required subtitle.', toolCalls: [] })
+    ]);
+    await mkvSubReqAgent.plan({
+        jobMessage: subReqMsg,
+        videoLocalPath: mkvPlayableAac,
+        otherLocalPaths: []
+    });
+    t.false(missingSubCompileRes.valid);
+    t.is(missingSubCompileRes.stage, 'compile');
+    t.true(missingSubCompileRes.errors[0].includes('subtitleRequired is true'));
 });
 

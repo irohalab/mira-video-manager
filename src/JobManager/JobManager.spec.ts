@@ -38,7 +38,12 @@ import { FakeSentry } from '../test-helpers/FakeSentry';
 import { FileManageService } from '../services/FileManageService';
 import { AgentPlanningError } from '../agent/AgentPlanningError';
 import { ConversionPlanningAgent } from '../agent/ConversionPlanningAgent';
+import { EventEmitter } from 'events';
+import { mkdtemp, readFile, rm } from 'fs/promises';
+import { tmpdir } from 'os';
+import { AgentLogController } from '../api-service/socket-controller/AgentLogController';
 import { Action } from '../domains/Action';
+import { ValidateAction } from '../domains/ValidateAction';
 
 type Cxt = { container: Container };
 
@@ -422,6 +427,133 @@ test.serial('Agent job marks UnrecoverableError on AgentPlanningError and preser
     t.true(signalAborted);
     t.false(cancelFailedEmitted);
     t.is((await jobRepo.findOne({ id: cancelJob.id })).status, JobStatus.Canceled);
+
+    // 3) Pause during planning then resume resets agent-log.json so live WebSocket tailing streams resumed attempt
+    const logTmpDir = await mkdtemp(join(tmpdir(), 'mira-jm-agentlog-'));
+    const origJobLogPath = configManager.jobLogPath.bind(configManager);
+    configManager.jobLogPath = () => logTmpDir;
+    try {
+        let attempt = 0;
+        let releasePausedAttempt: () => void;
+        const pausedGate = new Promise<void>((resolve) => {
+            releasePausedAttempt = resolve;
+        });
+        container.rebind<ConversionPlanningAgent>(TYPES_VM.ConversionPlanningAgent).toConstantValue({
+            plan: async ({ signal, onStreamEvent }) => {
+                attempt++;
+                if (attempt === 1) {
+                    await onStreamEvent?.({
+                        type: 'start',
+                        timestamp: new Date().toISOString(),
+                        model: 'gpt-6-luna',
+                        initialPrompt: 'attempt-1'
+                    });
+                    signal?.addEventListener('abort', () => releasePausedAttempt());
+                    await pausedGate;
+                    throw new Error('Paused');
+                }
+                await onStreamEvent?.({
+                    type: 'start',
+                    timestamp: new Date().toISOString(),
+                    model: 'gpt-6-luna',
+                    initialPrompt: 'attempt-2'
+                });
+                await onStreamEvent?.({
+                    type: 'finish',
+                    timestamp: new Date().toISOString(),
+                    status: 'succeeded',
+                    summary: 'resumed-ok'
+                });
+                const valAct = new ValidateAction();
+                valAct.id = 'v_val';
+                return {
+                    actionMap: { v_val: valAct },
+                    turnsUsed: 1,
+                    summary: 'resumed-ok'
+                };
+            }
+        });
+
+        const pauseResumeJob = createJob(jobExecutorId, JobStatus.Queueing);
+        pauseResumeJob.actionMap = null;
+        pauseResumeJob.jobMessage.useAgent = true;
+        pauseResumeJob.jobMessage.actions = null;
+        await jobRepo.save(pauseResumeJob);
+
+        const jmFirst = container.get<JobManager>(JobManager);
+        const firstRun = jmFirst.start(pauseResumeJob.id, jobExecutorId, false);
+        await new Promise((r) => setTimeout(r, 30));
+        await jmFirst.pause();
+        await firstRun;
+        t.is((await jobRepo.findOne({ id: pauseResumeJob.id })).status, JobStatus.Pause);
+
+        // Resume the paused job and stream attempt-2 live via AgentLogController while Running
+        const sessionId = await dbService.getSessionRepository().newSession();
+        let releaseSecondAttempt: () => void;
+        const secondAttemptGate = new Promise<void>((resolve) => {
+            releaseSecondAttempt = resolve;
+        });
+        container.rebind<ConversionPlanningAgent>(TYPES_VM.ConversionPlanningAgent).toConstantValue({
+            plan: async ({ onStreamEvent }) => {
+                await onStreamEvent?.({
+                    type: 'start',
+                    timestamp: new Date().toISOString(),
+                    model: 'gpt-6-luna',
+                    initialPrompt: 'attempt-2'
+                });
+                await secondAttemptGate;
+                await onStreamEvent?.({
+                    type: 'finish',
+                    timestamp: new Date().toISOString(),
+                    status: 'succeeded',
+                    summary: 'resumed-ok'
+                });
+                const valAct = new ValidateAction();
+                valAct.id = 'v_val';
+                return {
+                    actionMap: { v_val: valAct },
+                    turnsUsed: 1,
+                    summary: 'resumed-ok'
+                };
+            }
+        });
+
+        const jmSecond = container.get<JobManager>(JobManager);
+        const secondRun = jmSecond.start(pauseResumeJob.id, jobExecutorId, true);
+        await new Promise((r) => setTimeout(r, 30));
+
+        const liveSocket = Object.assign(new EventEmitter(), {
+            disconnected: false,
+            disconnect() {
+                this.disconnected = true;
+                this.emit('disconnect', 'server disconnect');
+            }
+        });
+        const streamed: any[] = [];
+        const streamDone = new Promise<void>((resolve, reject) => {
+            liveSocket.on('log:line', (line: string) => streamed.push(JSON.parse(line)));
+            liveSocket.on('log:line_end', () => resolve());
+            liveSocket.on('error', reject);
+        });
+        const agentLogCtrl = new AgentLogController(dbService, configManager);
+        const ctrlPromise = agentLogCtrl.message(liveSocket as any, { jobId: pauseResumeJob.id, sessionId });
+        await new Promise((r) => setTimeout(r, 50));
+        releaseSecondAttempt!();
+
+        await Promise.all([secondRun, ctrlPromise, streamDone]);
+
+        t.is(streamed.length, 2);
+        t.is(streamed[0].initialPrompt, 'attempt-2');
+        t.is(streamed[1].summary, 'resumed-ok');
+
+        const rawAgentLog = await readFile(join(logTmpDir, pauseResumeJob.id, 'agent-log.json'), 'utf-8');
+        const logEntries = rawAgentLog.trim().split('\n').map((l) => JSON.parse(l));
+        t.is(logEntries.filter((e) => e.type === 'start').length, 1);
+        t.is(logEntries[0].initialPrompt, 'attempt-2');
+    } finally {
+        configManager.jobLogPath = origJobLogPath;
+        await rm(logTmpDir, { recursive: true, force: true });
+    }
 });
 
 

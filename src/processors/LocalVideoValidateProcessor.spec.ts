@@ -305,6 +305,39 @@ test('validates upstream Convert vertex outputPath in NORMAL_JOB mode and enforc
 
     t.is(basename(outPath), `${valVertex.id}.mp4`);
     t.true(await fileManager.checkExists(`${valVertex.id}.mp4`, job.id));
+    // Post-conversion Validate preserves the upstream Convert artifact on disk so pause/resume
+    // cleanup on the Validate vertex never strands the finished Convert vertex without its output.
+    t.true(await fileManager.checkExists('converted.mp4', job.id));
+    await fileManager.localRemove(outPath);
+    t.true(await fileManager.checkExists('converted.mp4', job.id));
+
+    const resumedValVertex = new Vertex();
+    resumedValVertex.jobId = job.jobId;
+    resumedValVertex.action = Object.assign(new ValidateAction(), { requireStreamable: true });
+    resumedValVertex.actionType = ActionType.Validate;
+    resumedValVertex.upstreamVertexIds = [upVertex.id];
+    await vxRepo.save(resumedValVertex);
+
+    const resumedProcessor = t.context.container.get(LocalVideoValidateProcessor);
+    await resumedProcessor.prepare(job, resumedValVertex);
+    const resumedOut = await resumedProcessor.process(resumedValVertex);
+    await resumedProcessor.dispose();
+    t.true(await fileManager.checkExists(basename(resumedOut), job.id));
+
+    // Canceling a running validator prevents file mutations after probe completes
+    const canceledValVertex = new Vertex();
+    canceledValVertex.jobId = job.jobId;
+    canceledValVertex.action = Object.assign(new ValidateAction(), { requireStreamable: true });
+    canceledValVertex.actionType = ActionType.Validate;
+    canceledValVertex.upstreamVertexIds = [upVertex.id];
+    await vxRepo.save(canceledValVertex);
+
+    const canceledProcessor = t.context.container.get(LocalVideoValidateProcessor);
+    await canceledProcessor.prepare(job, canceledValVertex);
+    await canceledProcessor.cancel();
+    await canceledProcessor.process(canceledValVertex);
+    t.false(await fileManager.checkExists(`${canceledValVertex.id}.mp4`, job.id));
+    t.true(await fileManager.checkExists('converted.mp4', job.id));
 
     // When requireStreamable=true, non-faststart MP4 fails validation
     const nonStreamableJob = new JobMessage();

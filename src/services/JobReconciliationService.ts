@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { inject, injectable } from 'inversify';
+import { inject, injectable, optional } from 'inversify';
 import {
     RabbitMQService,
     RemoteFile,
@@ -67,7 +67,8 @@ export class JobReconciliationService {
     constructor(@inject(TYPES.DatabaseService) private _databaseService: DatabaseService,
                 @inject(TYPES.RabbitMQService) private _mqService: RabbitMQService,
                 @inject(TYPES.ConfigManager) private _configManager: ConfigManager,
-                @inject(TYPES.Sentry) private _sentry: Sentry) {
+                @inject(TYPES.Sentry) private _sentry: Sentry,
+                @optional() private _s3Service?: S3Service) {
     }
 
     public async reconcileFinishedJobs(videoFileIds: string[]): Promise<ReconciliationResult> {
@@ -96,7 +97,7 @@ export class JobReconciliationService {
                     result.skipped++;
                     continue;
                 }
-                const msg = this.buildVideoManagerMessage(job, validVertices);
+                const msg = await this.buildVideoManagerMessage(job, validVertices);
                 const routingKey = this._configManager.storageType() === 'S3' ? VIDEO_COMPLETE_KEY : VIDEO_MANAGER_GENERAL;
                 const published = await this._mqService.publish(VIDEO_MANAGER_EXCHANGE, routingKey, msg);
                 if (published) {
@@ -121,20 +122,27 @@ export class JobReconciliationService {
      * reconstructed deterministically (no re-upload to S3), matching the URIs
      * produced by JobExecutor.notifyFinished.
      */
-    private buildVideoManagerMessage(job: Job, outputVertices: Vertex[]): VideoManagerMessage {
+    private async buildVideoManagerMessage(job: Job, outputVertices: Vertex[]): Promise<VideoManagerMessage> {
         const msg = new VideoManagerMessage();
         msg.id = randomUUID();
-        msg.processedFiles = outputVertices.map((vx) => {
-            const rf = this.toRemoteFile(vx.outputPath, 'video', job.jobMessageId, vx.id) as RemoteFile & { artifactMeta?: OutputArtifactMeta };
+        msg.processedFiles = await Promise.all(outputVertices.map(async (vx) => {
+            const preferPrefixedFallback = Boolean(job.jobMessage?.useAgent || vx.action?.outputArtifact);
+            const rf = await this.toRemoteFile(
+                vx.outputPath,
+                'video',
+                job.jobMessageId,
+                vx.id,
+                preferPrefixedFallback
+            ) as RemoteFile & { artifactMeta?: OutputArtifactMeta };
             if (vx.action?.outputArtifact) {
                 rf.artifactMeta = { ...vx.action.outputArtifact };
             }
             return rf;
-        });
+        }));
 
-        const thumbnailPath = this.toRemoteFile(job.metadata.thumbnailPath, 'image', job.jobMessageId);
-        const keyframeImagePathList = (job.metadata.keyframeImagePathList || [])
-            .map((p) => this.toRemoteFile(p, 'image', job.jobMessageId));
+        const thumbnailPath = await this.toRemoteFile(job.metadata.thumbnailPath, 'image', job.jobMessageId);
+        const keyframeImagePathList = await Promise.all((job.metadata.keyframeImagePathList || [])
+            .map((p) => this.toRemoteFile(p, 'image', job.jobMessageId)));
 
         msg.metadata = Object.assign({}, job.metadata, { thumbnailPath, keyframeImagePathList });
         msg.jobExecutorId = job.jobExecutorId;
@@ -145,7 +153,13 @@ export class JobReconciliationService {
         return msg;
     }
 
-    private toRemoteFile(localPath: string, fileType: 'image'|'video', jobMessageId: string, keyPrefix?: string): RemoteFile {
+    private async toRemoteFile(
+        localPath: string,
+        fileType: 'image' | 'video',
+        jobMessageId: string,
+        keyPrefix?: string,
+        preferPrefixedFallback: boolean = false
+    ): Promise<RemoteFile> {
         const remoteFile = new RemoteFile();
         remoteFile.filename = basename(localPath);
         remoteFile.fileLocalPath = localPath;
@@ -156,7 +170,9 @@ export class JobReconciliationService {
             } else {
                 bucket = this._configManager.s3publicConfig().videoBucket;
             }
-            const s3Key = S3Service.buildObjectKey(localPath, keyPrefix);
+            const s3Key = this._s3Service
+                ? await this._s3Service.resolveExistingObjectKey(bucket, localPath, keyPrefix, preferPrefixedFallback)
+                : (preferPrefixedFallback ? S3Service.buildObjectKey(localPath, keyPrefix) : remoteFile.filename);
             remoteFile.fileUri = `s3://${bucket}/${s3Key}`;
         } else {
             remoteFile.fileUri = this._configManager.getFileUrl(remoteFile.filename, jobMessageId);

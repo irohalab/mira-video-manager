@@ -35,13 +35,16 @@ export abstract class BaseProfile {
         return audioStream.channels;
     }
 
-    protected getInputCommandArgs(): string[] {
-        let cmd = [];
+    protected getInputCommandArgs(includeDefaultAudioMap: boolean = true): string[] {
+        let cmd: string[] = [];
         if (this.action.videoFilePath) {
             cmd = cmd.concat(['-i', this.action.videoFilePath]);
         }
         if (this.action.audioFilePath) {
             cmd = cmd.concat(['-i', this.action.audioFilePath]);
+        }
+        if (includeDefaultAudioMap && this.action.videoFilePath && this.action.audioFilePath) {
+            cmd = cmd.concat(['-map', '0:v:0', '-map', '1:a:0']);
         }
         if (this.action.subtitlePath) {
             const effectiveFontsDir = this.action.fontsDirPath || this.fontsDir;

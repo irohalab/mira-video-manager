@@ -1022,6 +1022,11 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
         }
 
         const actionMap = compileRes.actionMap!;
+        const requiredSubErrors = await this.checkSubtitleRequiredConstraint(actionMap, input);
+        if (requiredSubErrors.length > 0) {
+            return recordFailure('compile', requiredSubErrors);
+        }
+
         const streamCopyErrors = await this.checkUnnecessaryStreamReencode(actionMap, input);
         if (streamCopyErrors.length > 0) {
             return recordFailure('compile', streamCopyErrors);
@@ -1175,6 +1180,69 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
         }
 
         return reasons;
+    }
+
+    private async checkSubtitleRequiredConstraint(actionMap: ActionMap, input: PlanningInput): Promise<string[]> {
+        if (!input.jobMessage.agentConfig?.subtitleRequired) {
+            return [];
+        }
+
+        const actions = Object.values(actionMap);
+        const convertActions = actions.filter((act): act is ConvertAction => act.type === ActionType.Convert);
+        const hasStandaloneValidate = actions.some(
+            (act) => act.type === ActionType.Validate && act.upstreamActionIds.length === 0
+        );
+        const allConvertsBurnSub = convertActions.length > 0 && convertActions.every((convAct) => {
+            if (convAct.profile === 'image_subtitle') {
+                return true;
+            }
+            const hasSubBinding = Boolean(convAct.inputBindings?.subtitle);
+            const burnDisabled = convAct.profile === 'structured' && convAct.profileExtraData?.subtitle?.burnIn === false;
+            return hasSubBinding && !burnDisabled;
+        });
+
+        if (!hasStandaloneValidate && allConvertsBurnSub) {
+            return [];
+        }
+
+        const hasAvailableSubSource = await this.hasAnySubtitleCandidate(input);
+        if (!hasAvailableSubSource) {
+            throw new AgentPlanningError(
+                'MISSING_REQUIRED_STREAM',
+                'agentConfig.subtitleRequired is true, but no embedded or external subtitle streams/files exist in this job'
+            );
+        }
+
+        return [
+            'agentConfig.subtitleRequired is true: the conversion plan must burn a subtitle into the video ' +
+            '(connect a subtitle extract node via role="subtitle" or use profile="image_subtitle"), ' +
+            'or call abort_planning with code="MISSING_REQUIRED_STREAM" if no target-language subtitle exists.'
+        ];
+    }
+
+    private async hasAnySubtitleCandidate(input: PlanningInput): Promise<boolean> {
+        try {
+            const probeResult = await probeMedia(input.videoLocalPath);
+            if ((probeResult.streams || []).some((s) => s.codec_type === 'subtitle')) {
+                return true;
+            }
+        } catch {
+            // Fall through to inspect otherLocalPaths
+        }
+
+        for (const other of input.otherLocalPaths || []) {
+            const ext = extname(other.filename).toLowerCase();
+            if (SUBTITLE_EXT.includes(ext)) {
+                return true;
+            }
+            if (ext === '.rar') {
+                const entries = await this.listRarEntries(other.localPath);
+                if (entries.some((entry) => SUBTITLE_EXT.includes(extname(entry).toLowerCase()))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private async checkUnnecessaryStreamReencode(actionMap: ActionMap, input: PlanningInput): Promise<string[]> {

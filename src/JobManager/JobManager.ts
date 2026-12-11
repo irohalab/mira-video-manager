@@ -20,7 +20,7 @@ import { DatabaseService } from '../services/DatabaseService';
 import { ConfigManager } from '../utils/ConfigManager';
 import { Job } from '../entity/Job';
 import { JobStatus } from '../domains/JobStatus';
-import { appendFile, mkdir } from 'fs/promises';
+import { appendFile, mkdir, rm, writeFile } from 'fs/promises';
 import { join } from 'path';
 import { getFileLogger, LOG_END_FLAG } from '../utils/Logger';
 import pino from 'pino';
@@ -72,7 +72,11 @@ export class JobManager {
 
         const needsAgentPlanning = Boolean(this._job.jobMessage?.useAgent && !this._job.actionMap);
 
-        if (!needsAgentPlanning) {
+        if (needsAgentPlanning) {
+            // Clear any incomplete agent-log.json from a prior paused planning attempt before
+            // setting job status to Running, so live WebSocket tailers do not stop at an old LOG_END_FLAG.
+            await rm(join(this._logPath, 'agent-log.json'), { force: true });
+        } else {
             if (this._job.status === JobStatus.Queueing && !resume) {
                 this._jobLogger.info('creating vertices');
                 await this._vm.createAllVertices(this._job);
@@ -202,11 +206,13 @@ export class JobManager {
         }));
 
         const agentLogPath = join(this._logPath, 'agent-log.json');
-        let logDirCreated = false;
+        let logInitialized = false;
         const appendAgentEvent = async (payloadObj: AgentLogStreamEvent | { msg: string }) => {
-            if (!logDirCreated) {
+            if (!logInitialized) {
                 await mkdir(this._logPath, { recursive: true });
-                logDirCreated = true;
+                await writeFile(agentLogPath, `${JSON.stringify(payloadObj)}\n`, 'utf-8');
+                logInitialized = true;
+                return;
             }
             await appendFile(agentLogPath, `${JSON.stringify(payloadObj)}\n`, 'utf-8');
         };

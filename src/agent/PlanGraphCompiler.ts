@@ -358,8 +358,7 @@ export function compilePlanToActionMap(nodes: PlannedNode[]): CompilePlanResult 
             const p = (node.params || {}) as ValidatePlanParams;
             const act = new ValidateAction();
             act.id = node.id;
-            const hasUpstreamConvert = Boolean(node.inputs && node.inputs.length === 1);
-            act.requireStreamable = p.requireStreamable ?? hasUpstreamConvert;
+            act.requireStreamable = p.requireStreamable ?? true;
             if (node.outputArtifact) {
                 act.outputArtifact = { ...node.outputArtifact };
             }

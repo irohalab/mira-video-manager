@@ -26,7 +26,7 @@ import { ConvertAction } from '../domains/ConvertAction';
 import { basename, join } from 'path';
 import { FileManageService } from '../services/FileManageService';
 import { ActionType } from '../domains/ActionType';
-import { getStreamsWithFfprobe, isPlayableContainer } from '../utils/VideoProber';
+import { checkMp4Streamable, getStreamsWithFfprobe, isPlayableContainer } from '../utils/VideoProber';
 import {
     bindInjectablesForProcessorTest,
     prepareJobMessage,
@@ -148,6 +148,7 @@ test('Default Profile', async t => {
 test('ContainerOnlyProfile remuxes both streams unchanged into MP4', async t => {
     const path = await convert(t.context.container, sourceJob(), ContainerOnlyProfile.profileName);
     t.true(await isPlayableContainer(path));
+    t.true(await checkMp4Streamable(path));
     for (const stream of ['v', 'a'] as const) {
         t.is(await streamHash(path, stream), await streamHash(source, stream));
     }
@@ -156,8 +157,70 @@ test('ContainerOnlyProfile remuxes both streams unchanged into MP4', async t => 
 test('SoundOnlyProfile encodes AAC and copies the video stream', async t => {
     const path = await convert(t.context.container, sourceJob(), SoundOnlyProfile.profileName);
     const streams = await getStreamsWithFfprobe(path);
+    t.true(await checkMp4Streamable(path));
     t.deepEqual(streams.map(s => s.codec_name), ['mpeg4', 'aac']);
     t.is(await streamHash(path, 'v'), await streamHash(source, 'v'));
+
+    // Bound audioFilePath is mapped from input 1 instead of input 0's default stereo stream
+    const dualInVideo = join(tempDir, 'dual-in0-eng.mkv');
+    const boundJpnAudio = join(tempDir, 'bound-in1-jpn.m4a');
+    await exec('ffmpeg', [
+        '-y', '-v', 'error',
+        '-f', 'lavfi', '-i', 'color=black:s=160x120:r=10:d=1',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:d=1',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-ac', '2', '-metadata:s:a:0', 'language=eng',
+        dualInVideo
+    ]);
+    await exec('ffmpeg', [
+        '-y', '-v', 'error',
+        '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=22050:d=1',
+        '-c:a', 'aac', '-ac', '1', '-metadata:s:a:0', 'language=jpn',
+        boundJpnAudio
+    ]);
+
+    const fileManager = t.context.container.get(FileManageService);
+    const repo = t.context.container.get<DatabaseService>(TYPES.DatabaseService).getVertexRepository() as FakeVertexRepository;
+    for (const profileName of ['default', VideoOnlyProfile.profileName, ContainerOnlyProfile.profileName, SoundOnlyProfile.profileName]) {
+        const job = prepareJobMessage('dual-in0-eng.mkv', ['bound-in1-jpn.m4a']);
+        job.videoFile.fileLocalPath = dualInVideo;
+        job.otherFiles[0].fileLocalPath = boundJpnAudio;
+
+        const vVx = new Vertex();
+        vVx.action = Object.assign(new ExtractAction(), { id: 'v_in' });
+        vVx.actionType = ActionType.Extract;
+        vVx.jobId = job.jobId;
+        vVx.status = VertexStatus.Finished;
+        vVx.outputPath = await fileManager.downloadFile(job.videoFile, job.downloadAppId, job.id);
+        repo.addVertex(vVx);
+
+        const aVx = new Vertex();
+        aVx.action = Object.assign(new ExtractAction(), { id: 'a_in' });
+        aVx.actionType = ActionType.Extract;
+        aVx.jobId = job.jobId;
+        aVx.status = VertexStatus.Finished;
+        aVx.outputPath = await fileManager.downloadFile(job.otherFiles[0], job.downloadAppId, job.id);
+        repo.addVertex(aVx);
+
+        const convAct = new ConvertAction();
+        convAct.profile = profileName;
+        convAct.inputBindings = { video: 'v_in', audio: 'a_in' };
+        const convVx = new Vertex();
+        convVx.action = convAct;
+        convVx.actionType = ActionType.Convert;
+        convVx.jobId = job.jobId;
+        convVx.upstreamVertexIds = [vVx.id, aVx.id];
+
+        const proc = t.context.container.get(LocalConvertProcessor);
+        await proc.prepare(job, convVx);
+        const out = await proc.process(convVx);
+        await proc.dispose();
+
+        const outStreams = await getStreamsWithFfprobe(out);
+        const outAudio: any = outStreams.find(s => s.codec_type === 'audio');
+        t.is(outAudio.channels, 1, `Profile ${profileName} should mux bound 1ch input rather than input 0 2ch audio`);
+        t.true(await checkMp4Streamable(out), `Profile ${profileName} output should be faststart streamable`);
+    }
 });
 
 test('VideoOnlyProfile encodes H.264, copies audio, and optionally burns subtitles into the frames', async t => {
