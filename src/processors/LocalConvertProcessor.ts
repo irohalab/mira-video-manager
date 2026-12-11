@@ -37,6 +37,7 @@ import { DefaultExtractor } from './extractors/DefaultExtractor';
 import { FileExtractor } from './extractors/FileExtractor';
 import { SubtitleExtractor } from './extractors/SubtitleExtractor';
 import { AudioExtractor } from './extractors/AudioExtractor';
+import { FontAttachmentExtractor } from './extractors/FontAttachmentExtractor';
 
 const logger = getStdLogger();
 /**
@@ -65,69 +66,102 @@ export class LocalConvertProcessor implements VideoProcessor {
 
     public async process(vertex: Vertex): Promise<string> {
         const currentAction = vertex.action as ConvertAction;
-        let videoFilePath,
-            subtitleFilePath,
-            audioFilePath;
+        let videoFilePath: string;
+        let subtitleFilePath: string;
+        let audioFilePath: string;
+        let fontsDirPath: string;
         let ext: string;
-        for (const upstreamVertex of this.upstreamVertices) {
-            const vertexOutputPath = upstreamVertex.outputPath;
-            switch (upstreamVertex.actionType) {
-                case ActionType.Convert:
-                    videoFilePath = vertexOutputPath;
-                    break;
-                case ActionType.Extract:
-                    const extractAction = upstreamVertex.action as ExtractAction;
-                    switch (extractAction.extractorId) {
-                        case DefaultExtractor.Id:
-                            switch(extractAction.extractTarget) {
-                                case ExtractTarget.KeepContainer:
-                                    ext = extname(vertexOutputPath);
-                                    if (!videoFilePath && VIDEO_FILE_EXT.includes(ext)) {
-                                        videoFilePath = vertexOutputPath;
-                                    } else if (!audioFilePath && AUDIO_FILE_EXT.includes(ext)) {
-                                        audioFilePath = vertexOutputPath;
-                                    } else if (!subtitleFilePath && SUBTITLE_EXT.includes(ext)) {
-                                        subtitleFilePath = vertexOutputPath;
-                                    }
-                                    break;
-                                case ExtractTarget.AudioStream:
-                                    audioFilePath = vertexOutputPath;
-                                    break;
-                                case ExtractTarget.Subtitle:
-                                    subtitleFilePath = vertexOutputPath;
-                                    break;
-                            }
-                            break;
-                        case FileExtractor.Id:
-                            ext = extname(vertexOutputPath);
-                            if (!videoFilePath && VIDEO_FILE_EXT.includes(ext)) {
-                                videoFilePath = vertexOutputPath;
-                            } else if (!audioFilePath && AUDIO_FILE_EXT.includes(ext)) {
-                                audioFilePath = vertexOutputPath;
-                            } else if (!subtitleFilePath && SUBTITLE_EXT.includes(ext)) {
-                                subtitleFilePath = vertexOutputPath;
-                            }
-                            break;
-                        case SubtitleExtractor.Id:
-                            subtitleFilePath = vertexOutputPath;
-                            break;
-                        case AudioExtractor.Id:
-                            audioFilePath = vertexOutputPath;
-                            break;
-                        default:
-                            throw new Error(`ExtractId: ${extractAction.extractorId} haven't support this is a bug`);
-                    }
 
-                    break;
-                case ActionType.Merge:
-                    // TODO: support merge output
-                    break;
-                // fragment should the final output, should not be in upstream of convert action
+        if (currentAction.inputBindings && Object.keys(currentAction.inputBindings).length > 0) {
+            const byActionId = new Map<string, Vertex>();
+            for (const upstreamVertex of this.upstreamVertices) {
+                if (upstreamVertex?.action?.id) {
+                    byActionId.set(upstreamVertex.action.id, upstreamVertex);
+                }
+            }
+            const resolveRole = (role: 'video' | 'audio' | 'subtitle' | 'fonts'): string | undefined => {
+                const actionId = currentAction.inputBindings[role];
+                if (!actionId) {
+                    return undefined;
+                }
+                const matched = byActionId.get(actionId);
+                if (!matched || !matched.outputPath) {
+                    throw new Error(`Missing upstream output for ConvertAction role "${role}" (actionId=${actionId})`);
+                }
+                return matched.outputPath;
+            };
+            videoFilePath = resolveRole('video');
+            audioFilePath = resolveRole('audio');
+            subtitleFilePath = resolveRole('subtitle');
+            fontsDirPath = resolveRole('fonts');
+        } else {
+            for (const upstreamVertex of this.upstreamVertices) {
+                const vertexOutputPath = upstreamVertex.outputPath;
+                switch (upstreamVertex.actionType) {
+                    case ActionType.Convert:
+                        videoFilePath = vertexOutputPath;
+                        break;
+                    case ActionType.Extract:
+                        const extractAction = upstreamVertex.action as ExtractAction;
+                        switch (extractAction.extractorId) {
+                            case DefaultExtractor.Id:
+                                switch(extractAction.extractTarget) {
+                                    case ExtractTarget.KeepContainer:
+                                        ext = extname(vertexOutputPath);
+                                        if (!videoFilePath && VIDEO_FILE_EXT.includes(ext)) {
+                                            videoFilePath = vertexOutputPath;
+                                        } else if (!audioFilePath && AUDIO_FILE_EXT.includes(ext)) {
+                                            audioFilePath = vertexOutputPath;
+                                        } else if (!subtitleFilePath && SUBTITLE_EXT.includes(ext)) {
+                                            subtitleFilePath = vertexOutputPath;
+                                        }
+                                        break;
+                                    case ExtractTarget.AudioStream:
+                                        audioFilePath = vertexOutputPath;
+                                        break;
+                                    case ExtractTarget.Subtitle:
+                                        subtitleFilePath = vertexOutputPath;
+                                        break;
+                                    case ExtractTarget.FontAttachments:
+                                        fontsDirPath = vertexOutputPath;
+                                        break;
+                                }
+                                break;
+                            case FileExtractor.Id:
+                                ext = extname(vertexOutputPath);
+                                if (!videoFilePath && VIDEO_FILE_EXT.includes(ext)) {
+                                    videoFilePath = vertexOutputPath;
+                                } else if (!audioFilePath && AUDIO_FILE_EXT.includes(ext)) {
+                                    audioFilePath = vertexOutputPath;
+                                } else if (!subtitleFilePath && SUBTITLE_EXT.includes(ext)) {
+                                    subtitleFilePath = vertexOutputPath;
+                                }
+                                break;
+                            case SubtitleExtractor.Id:
+                                subtitleFilePath = vertexOutputPath;
+                                break;
+                            case AudioExtractor.Id:
+                                audioFilePath = vertexOutputPath;
+                                break;
+                            case FontAttachmentExtractor.Id:
+                                fontsDirPath = vertexOutputPath;
+                                break;
+                            default:
+                                throw new Error(`ExtractId: ${extractAction.extractorId} haven't support this is a bug`);
+                        }
+
+                        break;
+                    case ActionType.Merge:
+                        // TODO: support merge output
+                        break;
+                    // fragment should the final output, should not be in upstream of convert action
+                }
             }
         }
         currentAction.videoFilePath = videoFilePath;
         currentAction.audioFilePath = audioFilePath;
         currentAction.subtitlePath = subtitleFilePath;
+        currentAction.fontsDirPath = fontsDirPath;
 
         const extra = { data: currentAction.profileExtraData } as any;
         if (subtitleFilePath) {

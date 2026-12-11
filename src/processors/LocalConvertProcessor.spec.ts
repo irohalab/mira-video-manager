@@ -26,10 +26,11 @@ import { ConvertAction } from '../domains/ConvertAction';
 import { basename, join } from 'path';
 import { FileManageService } from '../services/FileManageService';
 import { ActionType } from '../domains/ActionType';
-import { getStreamsWithFfprobe, isPlayableContainer } from '../utils/VideoProber';
+import { checkMp4Streamable, getStreamsWithFfprobe, isPlayableContainer } from '../utils/VideoProber';
 import {
     bindInjectablesForProcessorTest,
-    prepareJobMessage
+    prepareJobMessage,
+    projectRoot
 } from '../test-helpers/helpers';
 import { TYPES } from '@irohalab/mira-shared';
 import { DatabaseService } from '../services/DatabaseService';
@@ -44,12 +45,18 @@ import { TYPES_VM } from '../TYPES';
 import { BaseProfile } from './profiles/BaseProfile';
 import { ContainerOnlyProfile } from './profiles/ContainerOnlyProfile';
 import { ImageSubtitleExtraData, ImageSubtitleProfile } from './profiles/ImageSubtitleProfile';
+import { StructuredProfile } from './profiles/StructuredProfile';
 import { SoundOnlyProfile } from './profiles/SoundOnlyProfile';
 import { VideoOnlyProfile } from './profiles/VideoOnlyProfile';
 import { StreamDisposition } from '../domains/Media/StreamDisposition';
 import { StreamInfo } from '../domains/Media/StreamInfo';
-import { mkdtemp, rm, writeFile } from 'fs/promises';
+import { mkdtemp, readdir, rm, stat, writeFile } from 'fs/promises';
 import { DefaultExtractor } from './extractors/DefaultExtractor';
+import { FontAttachmentExtractor } from './extractors/FontAttachmentExtractor';
+import { SubtitleExtractor } from './extractors/SubtitleExtractor';
+import { LocalExtractProcessor } from './LocalExtractProcessor';
+import { ExtractorFactory, ExtractorInitiator } from './ExtractorFactory';
+import { Extractor } from './extractors/Extractor';
 import { JobMessage } from '../domains/JobMessage';
 
 const test = anyTest as TestFn<{ container: Container }>;
@@ -141,6 +148,7 @@ test('Default Profile', async t => {
 test('ContainerOnlyProfile remuxes both streams unchanged into MP4', async t => {
     const path = await convert(t.context.container, sourceJob(), ContainerOnlyProfile.profileName);
     t.true(await isPlayableContainer(path));
+    t.true(await checkMp4Streamable(path));
     for (const stream of ['v', 'a'] as const) {
         t.is(await streamHash(path, stream), await streamHash(source, stream));
     }
@@ -149,8 +157,70 @@ test('ContainerOnlyProfile remuxes both streams unchanged into MP4', async t => 
 test('SoundOnlyProfile encodes AAC and copies the video stream', async t => {
     const path = await convert(t.context.container, sourceJob(), SoundOnlyProfile.profileName);
     const streams = await getStreamsWithFfprobe(path);
+    t.true(await checkMp4Streamable(path));
     t.deepEqual(streams.map(s => s.codec_name), ['mpeg4', 'aac']);
     t.is(await streamHash(path, 'v'), await streamHash(source, 'v'));
+
+    // Bound audioFilePath is mapped from input 1 instead of input 0's default stereo stream
+    const dualInVideo = join(tempDir, 'dual-in0-eng.mkv');
+    const boundJpnAudio = join(tempDir, 'bound-in1-jpn.m4a');
+    await exec('ffmpeg', [
+        '-y', '-v', 'error',
+        '-f', 'lavfi', '-i', 'color=black:s=160x120:r=10:d=1',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:d=1',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-ac', '2', '-metadata:s:a:0', 'language=eng',
+        dualInVideo
+    ]);
+    await exec('ffmpeg', [
+        '-y', '-v', 'error',
+        '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=22050:d=1',
+        '-c:a', 'aac', '-ac', '1', '-metadata:s:a:0', 'language=jpn',
+        boundJpnAudio
+    ]);
+
+    const fileManager = t.context.container.get(FileManageService);
+    const repo = t.context.container.get<DatabaseService>(TYPES.DatabaseService).getVertexRepository() as FakeVertexRepository;
+    for (const profileName of ['default', VideoOnlyProfile.profileName, ContainerOnlyProfile.profileName, SoundOnlyProfile.profileName]) {
+        const job = prepareJobMessage('dual-in0-eng.mkv', ['bound-in1-jpn.m4a']);
+        job.videoFile.fileLocalPath = dualInVideo;
+        job.otherFiles[0].fileLocalPath = boundJpnAudio;
+
+        const vVx = new Vertex();
+        vVx.action = Object.assign(new ExtractAction(), { id: 'v_in' });
+        vVx.actionType = ActionType.Extract;
+        vVx.jobId = job.jobId;
+        vVx.status = VertexStatus.Finished;
+        vVx.outputPath = await fileManager.downloadFile(job.videoFile, job.downloadAppId, job.id);
+        repo.addVertex(vVx);
+
+        const aVx = new Vertex();
+        aVx.action = Object.assign(new ExtractAction(), { id: 'a_in' });
+        aVx.actionType = ActionType.Extract;
+        aVx.jobId = job.jobId;
+        aVx.status = VertexStatus.Finished;
+        aVx.outputPath = await fileManager.downloadFile(job.otherFiles[0], job.downloadAppId, job.id);
+        repo.addVertex(aVx);
+
+        const convAct = new ConvertAction();
+        convAct.profile = profileName;
+        convAct.inputBindings = { video: 'v_in', audio: 'a_in' };
+        const convVx = new Vertex();
+        convVx.action = convAct;
+        convVx.actionType = ActionType.Convert;
+        convVx.jobId = job.jobId;
+        convVx.upstreamVertexIds = [vVx.id, aVx.id];
+
+        const proc = t.context.container.get(LocalConvertProcessor);
+        await proc.prepare(job, convVx);
+        const out = await proc.process(convVx);
+        await proc.dispose();
+
+        const outStreams = await getStreamsWithFfprobe(out);
+        const outAudio: any = outStreams.find(s => s.codec_type === 'audio');
+        t.is(outAudio.channels, 1, `Profile ${profileName} should mux bound 1ch input rather than input 0 2ch audio`);
+        t.true(await checkMp4Streamable(out), `Profile ${profileName} output should be faststart streamable`);
+    }
 });
 
 test('VideoOnlyProfile encodes H.264, copies audio, and optionally burns subtitles into the frames', async t => {
@@ -372,4 +442,208 @@ test('ImageSubtitleProfile selects matching audio stream across multiple audio t
         { message: 'Could not find audio track that match condition' }
     );
 });
+
+test('StructuredProfile and ConvertAction.inputBindings encode with bracketed subtitle path, maxHeight, and stereo downmix', async t => {
+    const fileManager = t.context.container.get(FileManageService);
+    const repo = t.context.container.get<DatabaseService>(TYPES.DatabaseService).getVertexRepository() as FakeVertexRepository;
+
+    const bracketSubPath = join(tempDir, '[Group] Ep01: Subtitle.srt');
+    await writeFile(bracketSubPath, '1\n00:00:00,000 --> 00:00:01,000\nStructured caption\n');
+
+    const job = prepareJobMessage('source.mkv', ['[Group] Ep01: Subtitle.srt']);
+    job.videoFile.fileLocalPath = source;
+    job.otherFiles[0].fileLocalPath = bracketSubPath;
+
+    const vExtAct = new ExtractAction();
+    vExtAct.id = 'v_ext';
+    const vExtVx = new Vertex();
+    vExtVx.action = vExtAct;
+    vExtVx.actionType = ActionType.Extract;
+    vExtVx.jobId = job.jobId;
+    vExtVx.status = VertexStatus.Finished;
+    vExtVx.outputPath = await fileManager.downloadFile(job.videoFile, job.downloadAppId, job.id);
+    repo.addVertex(vExtVx);
+
+    const sExtAct = new ExtractAction();
+    sExtAct.id = 's_ext';
+    const sExtVx = new Vertex();
+    sExtVx.action = sExtAct;
+    sExtVx.actionType = ActionType.Extract;
+    sExtVx.jobId = job.jobId;
+    sExtVx.status = VertexStatus.Finished;
+    sExtVx.outputPath = await fileManager.downloadFile(job.otherFiles[0], job.downloadAppId, job.id);
+    repo.addVertex(sExtVx);
+
+    const convertAction = new ConvertAction();
+    convertAction.id = 'conv_struct';
+    convertAction.profile = StructuredProfile.profileName;
+    convertAction.inputBindings = {
+        video: 'v_ext',
+        subtitle: 's_ext'
+    };
+    convertAction.profileExtraData = {
+        video: { codec: 'h264', preset: 'veryfast', crf: 23, maxHeight: 120 },
+        audio: { codec: 'aac', downmixStereo: true, bitrateKbps: 128 },
+        subtitle: { burnIn: true }
+    };
+
+    const convVx = new Vertex();
+    convVx.action = convertAction;
+    convVx.actionType = ActionType.Convert;
+    convVx.jobId = job.jobId;
+    convVx.upstreamVertexIds = [vExtVx.id, sExtVx.id];
+
+    const processor = t.context.container.get(LocalConvertProcessor);
+    await processor.prepare(job, convVx);
+    const outPath = await processor.process(convVx);
+    await processor.dispose();
+
+    t.true(await isPlayableContainer(outPath));
+    const outStreams = await getStreamsWithFfprobe(outPath);
+    const vStream: any = outStreams.find(s => s.codec_type === 'video');
+    const aStream: any = outStreams.find(s => s.codec_type === 'audio');
+    t.is(vStream.codec_name, 'h264');
+    t.is(vStream.height, 120);
+    t.is(aStream.codec_name, 'aac');
+    t.is(aStream.channels, 2);
+
+    // Reject invalid copy + filter combination
+    const badAction = new ConvertAction();
+    badAction.videoFilePath = source;
+    badAction.subtitlePath = bracketSubPath;
+    const badProfile = new StructuredProfile(badAction, { video: { codec: 'copy' } });
+    await t.throwsAsync(() => badProfile.getCommandArgs(), {
+        message: /cannot be combined with video filters/
+    });
+
+    // StructuredProfile sampleRate (-ar) and ImageSubtitleProfile 5.1/96kHz downmix/resample
+    const resampleAction = new ConvertAction();
+    resampleAction.videoFilePath = source;
+    const resampleArgs = await new StructuredProfile(resampleAction, {
+        video: { codec: 'copy' },
+        audio: { codec: 'aac', downmixStereo: true, sampleRate: 48000 }
+    }).getCommandArgs();
+    t.true(resampleArgs.includes('-ac') && resampleArgs[resampleArgs.indexOf('-ac') + 1] === '2');
+    t.true(resampleArgs.includes('-ar') && resampleArgs[resampleArgs.indexOf('-ar') + 1] === '48000');
+
+    const surroundHiResPgsArgs = await buildImageSubProfile({
+        '/tmp/ep01.mkv': [
+            { index: 0, codec_type: 'video', codec_name: 'hevc', width: 1920, height: 1080 },
+            { index: 1, codec_type: 'audio', codec_name: 'flac', channels: 6, sample_rate: '96000' },
+            { index: 2, codec_type: 'subtitle', codec_name: 'hdmv_pgs_subtitle', width: 1920, height: 1080, tags: { language: 'chi' } }
+        ]
+    }).getCommandArgs();
+    t.deepEqual(surroundHiResPgsArgs.slice(-8), ['-c:a', 'aac', '-ac', '2', '-ar', '48000', '-strict', '-2']);
+});
+
+test('FontAttachmentExtractor + LocalConvertProcessor burns ASS with muxed MKV font, honors forceFontName, and cleans up temp dir', async t => {
+    t.context.container.bind<ExtractorInitiator>(TYPES_VM.ExtractorFactory).toFactory<Extractor>(ExtractorFactory);
+    const fileManager = t.context.container.get(FileManageService);
+    const repo = t.context.container.get<DatabaseService>(TYPES.DatabaseService).getVertexRepository() as FakeVertexRepository;
+
+    const assPath = join(tempDir, 'styled-cht.ass');
+    const coverPath = join(tempDir, 'cover.jpg');
+    const mkvWithMuxedFont = join(tempDir, 'muxed-font-ep01.mkv');
+    const bundledFontPath = join(projectRoot, 'fonts/華康蚪風體.TTF');
+
+    await writeFile(
+        assPath,
+        [
+            '[Script Info]',
+            'ScriptType: v4.00+',
+            'PlayResX: 320',
+            'PlayResY: 180',
+            '',
+            '[V4+ Styles]',
+            'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+            'Style: Default,華康蚪風體,42,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1',
+            '',
+            '[Events]',
+            'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+            'Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,中文測試字幕'
+        ].join('\n'),
+        'utf8'
+    );
+    await exec('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=red:s=32x32:d=1', '-frames:v', '1', coverPath]);
+    await exec('ffmpeg', [
+        '-v', 'error',
+        '-f', 'lavfi', '-i', 'color=black:s=320x180:r=5:d=1',
+        '-f', 'lavfi', '-i', 'sine=duration=1',
+        '-i', assPath,
+        '-map', '0:v:0', '-map', '1:a:0', '-map', '2:s:0',
+        '-attach', bundledFontPath, '-metadata:s:t:0', 'mimetype=font/ttf', '-metadata:s:t:0', 'filename=MuxedTouFont.ttf',
+        '-attach', coverPath, '-metadata:s:t:1', 'mimetype=image/jpeg', '-metadata:s:t:1', 'filename=cover.jpg',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac',
+        '-c:s', 'ass', '-metadata:s:s:0', 'language=chi',
+        mkvWithMuxedFont
+    ]);
+
+    const job = prepareJobMessage('muxed-font-ep01.mkv');
+    job.videoFile.fileLocalPath = mkvWithMuxedFont;
+    const localVideo = await fileManager.downloadFile(job.videoFile, job.downloadAppId, job.id);
+
+    // Run real LocalExtractProcessor for video passthrough, ASS subtitle, and FontAttachment
+    const runExtract = async (id: string, extractorId: string, extractTarget: ExtractTarget): Promise<Vertex> => {
+        const act = new ExtractAction();
+        act.id = id;
+        act.extractorId = extractorId;
+        act.extractFrom = ExtractSource.VideoFile;
+        act.extractTarget = extractTarget;
+        const vx = new Vertex();
+        vx.action = act;
+        vx.actionType = ActionType.Extract;
+        vx.jobId = job.jobId;
+        const extProc = t.context.container.get(LocalExtractProcessor);
+        await extProc.prepare(job, vx);
+        vx.outputPath = await extProc.process(vx);
+        vx.status = VertexStatus.Finished;
+        await extProc.dispose();
+        repo.addVertex(vx);
+        return vx;
+    };
+
+    const vVx = await runExtract('v_ext', 'File', ExtractTarget.KeepContainer);
+    const sVx = await runExtract('s_ext', SubtitleExtractor.Id, ExtractTarget.Subtitle);
+    const fVx = await runExtract('f_ext', FontAttachmentExtractor.Id, ExtractTarget.FontAttachments);
+
+    // Only the font attachment was extracted (cover.jpg ignored)
+    const extractedFontFiles = await readdir(fVx.outputPath);
+    t.deepEqual(extractedFontFiles, ['MuxedTouFont.ttf']);
+
+    // Burn ASS using the extracted MKV font directory (without forceFontName)
+    const convAct = new ConvertAction();
+    convAct.id = 'v_conv';
+    convAct.profile = VideoOnlyProfile.profileName;
+    convAct.inputBindings = { video: 'v_ext', subtitle: 's_ext', fonts: 'f_ext' };
+    const convVx = new Vertex();
+    convVx.action = convAct;
+    convVx.actionType = ActionType.Convert;
+    convVx.jobId = job.jobId;
+    convVx.upstreamVertexIds = [vVx.id, sVx.id, fVx.id];
+
+    const convLogs: string[] = [];
+    const convProc = t.context.container.get(LocalConvertProcessor);
+    convProc.registerLogHandler((chunk) => convLogs.push(chunk));
+    await convProc.prepare(job, convVx);
+    const burnedOut = await convProc.process(convVx);
+    await convProc.dispose();
+
+    t.true(convLogs.join('\n').includes(`fontsdir='${fVx.outputPath}'`));
+    t.not(await streamHash(burnedOut, 'v', 'rawvideo'), await streamHash(localVideo, 'v', 'rawvideo'));
+
+    // Also verify forceFontName works even when ConfigManager.fontsDir() is empty
+    const forceAction = new ConvertAction();
+    forceAction.videoFilePath = localVideo;
+    forceAction.subtitlePath = sVx.outputPath;
+    forceAction.forceFontName = 'DFTouW4-B5';
+    const forceArgs = await new VideoOnlyProfile(forceAction, '').getCommandArgs();
+    t.true(forceArgs.includes(`subtitles='${sVx.outputPath}':force_style='Fontname=DFTouW4-B5'`));
+
+    // Verify cleanUpFiles cleanly removes the job folder including the nested fonts directory
+    await fileManager.cleanUpFiles(job.id);
+    await t.throwsAsync(() => stat(fVx.outputPath), { code: 'ENOENT' });
+});
+
+
 

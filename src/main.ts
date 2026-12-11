@@ -49,6 +49,10 @@ import { LocalVideoValidateProcessor } from './processors/LocalVideoValidateProc
 import { JobMetadataHelper } from './JobManager/JobMetadataHelper';
 import { JobMetadataHelperImpl } from './JobManager/JobMetadataHelperImpl';
 import { S3Service } from './services/S3Service';
+import { LlmClient } from './agent/LlmClient';
+import { OpenAiCompatibleClient } from './agent/OpenAiCompatibleClient';
+import { ConversionPlanningAgent } from './agent/ConversionPlanningAgent';
+import { ConversionPlanningAgentImpl } from './agent/ConversionPlanningAgentImpl';
 
 const JOB_EXECUTOR = 'JOB_EXECUTOR';
 const JOB_SCHEDULER = 'JOB_SCHEDULER';
@@ -70,19 +74,18 @@ container.bind<RabbitMQService>(TYPES.RabbitMQService).to(RascalImpl).inSingleto
 container.bind<FileManageService>(FileManageService).toSelf().inSingletonScope();
 
 if (startAs === JOB_EXECUTOR) {
-    if (execMode === EXEC_MODE_META) {
-        // VideoProcessor
-        container.bind<LocalVideoValidateProcessor>(TYPES_VM.LocalValidateProcessor).to(LocalVideoValidateProcessor);
-        // factory provider
-        container.bind<ProcessorFactoryInitiator>(TYPES_VM.ProcessorFactory).toFactory<VideoProcessor>(ProcessorFactory);
-    } else {
+    container.bind<LocalVideoValidateProcessor>(TYPES_VM.LocalValidateProcessor).to(LocalVideoValidateProcessor);
+    container.bind<ProcessorFactoryInitiator>(TYPES_VM.ProcessorFactory).toFactory<VideoProcessor>(ProcessorFactory);
+    if (execMode !== EXEC_MODE_META) {
         // VideoProcessor
         container.bind<LocalConvertProcessor>(TYPES_VM.LocalConvertProcessor).to(LocalConvertProcessor);
         container.bind<LocalExtractProcessor>(TYPES_VM.LocalExtractProcessor).to(LocalExtractProcessor);
         // factory provider
-        container.bind<ProcessorFactoryInitiator>(TYPES_VM.ProcessorFactory).toFactory<VideoProcessor>(ProcessorFactory);
         container.bind<ProfileFactoryInitiator>(TYPES_VM.ProfileFactory).toFactory<BaseProfile>(ProfileFactory);
         container.bind<ExtractorInitiator>(TYPES_VM.ExtractorFactory).toFactory<Extractor>(ExtractorFactory);
+        // Agent planning bindings
+        container.bind<LlmClient>(TYPES_VM.LlmClient).to(OpenAiCompatibleClient).inSingletonScope();
+        container.bind<ConversionPlanningAgent>(TYPES_VM.ConversionPlanningAgent).to(ConversionPlanningAgentImpl);
     }
     // JobMetadataHelper
     container.bind<JobMetadataHelper>(TYPES_VM.JobMetadataHelper).to(JobMetadataHelperImpl);

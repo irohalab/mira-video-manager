@@ -1,5 +1,5 @@
 /*
- * Copyright 2023 IROHA LAB
+ * Copyright 2026 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -26,7 +26,8 @@ module.exports = {
         "src/processors/*.spec.ts",
         "src/api-service/controller/*.spec.ts",
         "src/JobManager/*.spec.ts",
-        "src/domains/*.spec.ts"
+        "src/domains/*.spec.ts",
+        "src/agent/*.spec.ts"
     ],
     require: [
         "ts-node/register"

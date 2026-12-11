@@ -37,7 +37,7 @@ export class VertexRepository extends BaseEntityRepository<Vertex> {
         const vertices = await this.find({ jobId });
         if (vertices && vertices.length > 0) {
             return vertices.filter((vertex: Vertex) => {
-                return vertex.downstreamVertexIds.length === 0;
+                return vertex.downstreamVertexIds.length === 0 || vertex.action?.outputArtifact != null;
             });
         } else {
             return [];

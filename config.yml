@@ -91,3 +91,24 @@ s3_config:
 s3PublicConfig:
   videoBucket: 'public-video'
   imageBucket: 'public-image'
+
+# LLM configuration for Agent-mode conversion planning
+# Supports both OpenAI / Microsoft Foundry Responses API (e.g. gpt-6-luna) and Chat Completions API (e.g. DeepSeek-V4.1-Flash-1017).
+# API key can also be set via LLM_API_KEY, AZURE_OPENAI_API_KEY, or OPENAI_API_KEY.
+llm:
+  # Microsoft Foundry / Azure OpenAI example: 'https://<your-resource>.openai.azure.com/openai/v1'
+  # DeepSeek API example: 'https://api.deepseek.com/v1'
+  apiBaseUrl: 'https://api.openai.com/v1'
+  apiKey: ''
+  planningModel: 'gpt-6-luna'
+  translationModel: 'gpt-6-luna'
+  # 'auto' (default: uses /responses for gpt-5*/gpt-6*/o* and /chat/completions for DeepSeek/others), 'responses', or 'chat_completions'
+  wireApi: 'auto'
+  # Optional reasoning effort ('none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'); defaults to 'low' on GPT-6/5 Responses API
+  reasoningEffort: 'low'
+  planningTimeoutMs: 60000
+  maxPlanningTurns: 6
+  maxDryRunFailures: 3
+  requestTimeoutMs: 30000
+  maxRetries: 2
+  agentExtraJobProcessMinutes: 15

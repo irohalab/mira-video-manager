@@ -69,6 +69,7 @@ export class JobScheduler implements JobApplication {
     private _jobMessageConsumeTag: string;
     private _metaJobMessageConsumeTag: string;
     private _jobStatusCheckerTimerId: NodeJS.Timeout;
+    private _cancelGraceDelayMs: number = 10000;
 
     constructor(@inject(TYPES.ConfigManager) private _configManager: ConfigManager,
                 @inject(TYPES.DatabaseService) private _databaseService: DatabaseService,
@@ -265,7 +266,7 @@ export class JobScheduler implements JobApplication {
         job.jobMessageId = msg.id;
         job.status = JobStatus.Queueing;
         job.createTime = new Date();
-        job.actionMap = msg.actions;
+        job.actionMap = msg.actions ?? null;
         await this._databaseService.getJobRepository().save(job);
     }
 
@@ -281,11 +282,21 @@ export class JobScheduler implements JobApplication {
         jobMessage.downloadTaskId = msg.downloadTaskId;
         if (appliedRule) {
             logger.info({message: 'condition matched', video_id: msg.videoId, video_file: msg.videoFile, rule: appliedRule});
-            jobMessage.actions = appliedRule.actions;
             jobMessage.jobType = JobType.NORMAL_JOB;
+            if (appliedRule.useAgent) {
+                jobMessage.useAgent = true;
+                jobMessage.agentConfig = appliedRule.agentConfig ?? {};
+                jobMessage.actions = null;
+            } else {
+                jobMessage.useAgent = false;
+                jobMessage.agentConfig = null;
+                jobMessage.actions = appliedRule.actions;
+            }
         } else {
             logger.info({message: 'no condition matched', video_id: msg.videoId, video_file: msg.videoFile});
             const validateAction = new ValidateAction();
+            jobMessage.useAgent = false;
+            jobMessage.agentConfig = null;
             jobMessage.actions = {[validateAction.id]: validateAction};
             jobMessage.jobType = JobType.META_JOB;
         }
@@ -308,7 +319,16 @@ export class JobScheduler implements JobApplication {
     // check for unfinished jobs (not include meta jobs)
     private async doCheckJobStatus(): Promise<void> {
         const jobRepo = this._databaseService.getJobRepository();
-        const unfinishedRunningJobs = await jobRepo.getUnfinishedJobs(this._configManager.maxJobProcessTime());
+        const baseMaxMinutes = this._configManager.maxJobProcessTime();
+        const extraAgentMinutes = this._configManager.llmConfig?.()?.agentExtraJobProcessMinutes ?? 0;
+        const agentCutoffMs = Date.now() - ((baseMaxMinutes + extraAgentMinutes) * 60 * 1000);
+        const candidates = await jobRepo.getUnfinishedJobs(baseMaxMinutes);
+        const unfinishedRunningJobs = candidates.filter((job) => {
+            if (job.jobMessage?.useAgent && extraAgentMinutes > 0 && job.startTime) {
+                return new Date(job.startTime).getTime() < agentCutoffMs;
+            }
+            return true;
+        });
         // cancel and reschedule jobs
         for (const job of unfinishedRunningJobs) {
             const cmd = new CommandMessage();
@@ -317,7 +337,7 @@ export class JobScheduler implements JobApplication {
             await this._rabbitmqService.publish(VIDEO_MANAGER_EXCHANGE, VIDEO_MANAGER_COMMAND, cmd);
         }
 
-        await sleep(10000);
+        await sleep(this._cancelGraceDelayMs);
 
         for (const job of unfinishedRunningJobs) {
             const jobMessage = Object.assign({}, job.jobMessage);

@@ -21,6 +21,7 @@ import { interfaces } from "inversify";
 import { BaseProfile } from "./BaseProfile";
 import { ContainerOnlyProfile } from './ContainerOnlyProfile';
 import { ImageSubtitleProfile } from './ImageSubtitleProfile';
+import { StructuredProfile } from './StructuredProfile';
 import { ConvertAction } from '../../domains/ConvertAction';
 import { ConfigManager } from '../../utils/ConfigManager';
 import { TYPES } from '@irohalab/mira-shared';
@@ -38,6 +39,8 @@ export function ProfileFactory(context: interfaces.Context): ProfileFactoryIniti
                 return new ContainerOnlyProfile(action, fontsDir);
             case ImageSubtitleProfile.profileName:
                 return new ImageSubtitleProfile(action, profileExtraData?.data, fontsDir);
+            case StructuredProfile.profileName:
+                return new StructuredProfile(action, profileExtraData?.data, fontsDir);
             case DefaultProfile.profileName:
             default:
                 return new DefaultProfile(action, fontsDir);

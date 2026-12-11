@@ -36,6 +36,14 @@ import { FakeJobMetadataHelper } from '../test-helpers/FakeJobMetadataHelper';
 import { JobMetadataHelper } from './JobMetadataHelper';
 import { FakeSentry } from '../test-helpers/FakeSentry';
 import { FileManageService } from '../services/FileManageService';
+import { AgentPlanningError } from '../agent/AgentPlanningError';
+import { ConversionPlanningAgent } from '../agent/ConversionPlanningAgent';
+import { EventEmitter } from 'events';
+import { mkdtemp, readFile, rm } from 'fs/promises';
+import { tmpdir } from 'os';
+import { AgentLogController } from '../api-service/socket-controller/AgentLogController';
+import { Action } from '../domains/Action';
+import { ValidateAction } from '../domains/ValidateAction';
 
 type Cxt = { container: Container };
 
@@ -289,6 +297,263 @@ test.serial('Should not overwrite Canceled or Pause job status when a late EVENT
     const savedCanceled = await jobRepo.findOne({ id: canceledJob.id });
     t.is(savedCanceled.status, JobStatus.Canceled);
     t.false(failEmitted);
+});
+
+test.serial('Agent job downloads files first, invokes ConversionPlanningAgent, persists actionMap, and skips planning on resume', async (t) => {
+    const context = t.context as Cxt;
+    const container = context.container;
+    const configManager = container.get<ConfigManager>(TYPES.ConfigManager);
+    const dbService = container.get<DatabaseService>(TYPES.DatabaseService);
+    const jobRepo = dbService.getJobRepository();
+    const jobExecutorId = await configManager.jobExecutorId();
+
+    const callOrder: string[] = [];
+    const fileManager = container.get<FileManageService>(FileManageService);
+    fileManager.checkExists = async () => false;
+    fileManager.downloadFile = async (rf) => {
+        callOrder.push(`download:${rf.filename}`);
+        return `/tmp/${rf.filename}`;
+    };
+    container.rebind<FileManageService>(FileManageService).toConstantValue(fileManager);
+
+    const plannedAct = new Action();
+    let planCalls = 0;
+    const fakeAgent: ConversionPlanningAgent = {
+        plan: async () => {
+            planCalls++;
+            callOrder.push('plan');
+            return {
+                actionMap: { [plannedAct.id]: plannedAct },
+                turnsUsed: 2,
+                summary: 'Planned 1 action'
+            };
+        }
+    };
+    container.bind<ConversionPlanningAgent>(TYPES_VM.ConversionPlanningAgent).toConstantValue(fakeAgent);
+
+    const job = createJob(jobExecutorId, JobStatus.Queueing);
+    job.actionMap = null;
+    job.jobMessage.useAgent = true;
+    job.jobMessage.actions = null;
+    job.jobMessage.agentConfig = { targetSubtitleLanguage: 'zh-Hans' };
+    await jobRepo.save(job);
+
+    const jm = container.get<JobManager>(JobManager);
+    await jm.start(job.id, jobExecutorId, false);
+    const vx = jm['_vm'] as FakeVertexManager;
+
+    t.deepEqual(callOrder, [
+        'download:test-video-2.mkv',
+        'download:test-video-2.ass',
+        'plan'
+    ]);
+    t.is(planCalls, 1);
+    t.true(vx.vxCreated);
+    const persisted = await jobRepo.findOne({ id: job.id });
+    t.truthy(persisted.actionMap?.[plannedAct.id]);
+
+    // Pause and resume: planning agent must NOT be invoked a second time
+    await jm.pause();
+    const jmResume = container.get<JobManager>(JobManager);
+    await jmResume.start(job.id, jobExecutorId, true);
+    t.is(planCalls, 1);
+});
+
+test.serial('Agent job marks UnrecoverableError on AgentPlanningError and preserves Canceled when canceled during planning', async (t) => {
+    const context = t.context as Cxt;
+    const container = context.container;
+    const configManager = container.get<ConfigManager>(TYPES.ConfigManager);
+    const dbService = container.get<DatabaseService>(TYPES.DatabaseService);
+    const jobRepo = dbService.getJobRepository();
+    const jobExecutorId = await configManager.jobExecutorId();
+
+    const fileManager = container.get<FileManageService>(FileManageService);
+    fileManager.checkExists = async () => true;
+    container.rebind<FileManageService>(FileManageService).toConstantValue(fileManager);
+
+    // 1) Explicit AgentPlanningError -> UnrecoverableError + EVENT_JOB_FAILED
+    container.bind<ConversionPlanningAgent>(TYPES_VM.ConversionPlanningAgent).toConstantValue({
+        plan: async () => {
+            throw new AgentPlanningError('MISSING_REQUIRED_STREAM', 'No Chinese subtitle stream found');
+        }
+    });
+    const failJob = createJob(jobExecutorId, JobStatus.Queueing);
+    failJob.actionMap = null;
+    failJob.jobMessage.useAgent = true;
+    failJob.jobMessage.actions = null;
+    await jobRepo.save(failJob);
+
+    const jmFail = container.get<JobManager>(JobManager);
+    let failedJobId: string | null = null;
+    jmFail.events.on(JobManager.EVENT_JOB_FAILED, (id: string) => {
+        failedJobId = id;
+    });
+    await jmFail.start(failJob.id, jobExecutorId, false);
+    t.is(failedJobId, failJob.id);
+    t.is((await jobRepo.findOne({ id: failJob.id })).status, JobStatus.UnrecoverableError);
+
+    // 2) Cancel during planning -> Canceled without EVENT_JOB_FAILED
+    let releasePlan: () => void;
+    let signalAborted = false;
+    const planGate = new Promise<void>((resolve) => {
+        releasePlan = resolve;
+    });
+    container.rebind<ConversionPlanningAgent>(TYPES_VM.ConversionPlanningAgent).toConstantValue({
+        plan: async ({ signal }) => {
+            signal?.addEventListener('abort', () => {
+                signalAborted = true;
+                releasePlan();
+            });
+            await planGate;
+            throw new Error('Aborted');
+        }
+    });
+    const cancelJob = createJob(jobExecutorId, JobStatus.Queueing);
+    cancelJob.actionMap = null;
+    cancelJob.jobMessage.useAgent = true;
+    cancelJob.jobMessage.actions = null;
+    await jobRepo.save(cancelJob);
+
+    const jmCancel = container.get<JobManager>(JobManager);
+    let cancelFailedEmitted = false;
+    jmCancel.events.on(JobManager.EVENT_JOB_FAILED, () => {
+        cancelFailedEmitted = true;
+    });
+    const startPromise = jmCancel.start(cancelJob.id, jobExecutorId, false);
+    await new Promise((r) => setTimeout(r, 20));
+    await jmCancel.cancel();
+    await startPromise;
+
+    t.true(signalAborted);
+    t.false(cancelFailedEmitted);
+    t.is((await jobRepo.findOne({ id: cancelJob.id })).status, JobStatus.Canceled);
+
+    // 3) Pause during planning then resume resets agent-log.json so live WebSocket tailing streams resumed attempt
+    const logTmpDir = await mkdtemp(join(tmpdir(), 'mira-jm-agentlog-'));
+    const origJobLogPath = configManager.jobLogPath.bind(configManager);
+    configManager.jobLogPath = () => logTmpDir;
+    try {
+        let attempt = 0;
+        let releasePausedAttempt: () => void;
+        const pausedGate = new Promise<void>((resolve) => {
+            releasePausedAttempt = resolve;
+        });
+        container.rebind<ConversionPlanningAgent>(TYPES_VM.ConversionPlanningAgent).toConstantValue({
+            plan: async ({ signal, onStreamEvent }) => {
+                attempt++;
+                if (attempt === 1) {
+                    await onStreamEvent?.({
+                        type: 'start',
+                        timestamp: new Date().toISOString(),
+                        model: 'gpt-6-luna',
+                        initialPrompt: 'attempt-1'
+                    });
+                    signal?.addEventListener('abort', () => releasePausedAttempt());
+                    await pausedGate;
+                    throw new Error('Paused');
+                }
+                await onStreamEvent?.({
+                    type: 'start',
+                    timestamp: new Date().toISOString(),
+                    model: 'gpt-6-luna',
+                    initialPrompt: 'attempt-2'
+                });
+                await onStreamEvent?.({
+                    type: 'finish',
+                    timestamp: new Date().toISOString(),
+                    status: 'succeeded',
+                    summary: 'resumed-ok'
+                });
+                const valAct = new ValidateAction();
+                valAct.id = 'v_val';
+                return {
+                    actionMap: { v_val: valAct },
+                    turnsUsed: 1,
+                    summary: 'resumed-ok'
+                };
+            }
+        });
+
+        const pauseResumeJob = createJob(jobExecutorId, JobStatus.Queueing);
+        pauseResumeJob.actionMap = null;
+        pauseResumeJob.jobMessage.useAgent = true;
+        pauseResumeJob.jobMessage.actions = null;
+        await jobRepo.save(pauseResumeJob);
+
+        const jmFirst = container.get<JobManager>(JobManager);
+        const firstRun = jmFirst.start(pauseResumeJob.id, jobExecutorId, false);
+        await new Promise((r) => setTimeout(r, 30));
+        await jmFirst.pause();
+        await firstRun;
+        t.is((await jobRepo.findOne({ id: pauseResumeJob.id })).status, JobStatus.Pause);
+
+        // Resume the paused job and stream attempt-2 live via AgentLogController while Running
+        const sessionId = await dbService.getSessionRepository().newSession();
+        let releaseSecondAttempt: () => void;
+        const secondAttemptGate = new Promise<void>((resolve) => {
+            releaseSecondAttempt = resolve;
+        });
+        container.rebind<ConversionPlanningAgent>(TYPES_VM.ConversionPlanningAgent).toConstantValue({
+            plan: async ({ onStreamEvent }) => {
+                await onStreamEvent?.({
+                    type: 'start',
+                    timestamp: new Date().toISOString(),
+                    model: 'gpt-6-luna',
+                    initialPrompt: 'attempt-2'
+                });
+                await secondAttemptGate;
+                await onStreamEvent?.({
+                    type: 'finish',
+                    timestamp: new Date().toISOString(),
+                    status: 'succeeded',
+                    summary: 'resumed-ok'
+                });
+                const valAct = new ValidateAction();
+                valAct.id = 'v_val';
+                return {
+                    actionMap: { v_val: valAct },
+                    turnsUsed: 1,
+                    summary: 'resumed-ok'
+                };
+            }
+        });
+
+        const jmSecond = container.get<JobManager>(JobManager);
+        const secondRun = jmSecond.start(pauseResumeJob.id, jobExecutorId, true);
+        await new Promise((r) => setTimeout(r, 30));
+
+        const liveSocket = Object.assign(new EventEmitter(), {
+            disconnected: false,
+            disconnect() {
+                this.disconnected = true;
+                this.emit('disconnect', 'server disconnect');
+            }
+        });
+        const streamed: any[] = [];
+        const streamDone = new Promise<void>((resolve, reject) => {
+            liveSocket.on('log:line', (line: string) => streamed.push(JSON.parse(line)));
+            liveSocket.on('log:line_end', () => resolve());
+            liveSocket.on('error', reject);
+        });
+        const agentLogCtrl = new AgentLogController(dbService, configManager);
+        const ctrlPromise = agentLogCtrl.message(liveSocket as any, { jobId: pauseResumeJob.id, sessionId });
+        await new Promise((r) => setTimeout(r, 50));
+        releaseSecondAttempt!();
+
+        await Promise.all([secondRun, ctrlPromise, streamDone]);
+
+        t.is(streamed.length, 2);
+        t.is(streamed[0].initialPrompt, 'attempt-2');
+        t.is(streamed[1].summary, 'resumed-ok');
+
+        const rawAgentLog = await readFile(join(logTmpDir, pauseResumeJob.id, 'agent-log.json'), 'utf-8');
+        const logEntries = rawAgentLog.trim().split('\n').map((l) => JSON.parse(l));
+        t.is(logEntries.filter((e) => e.type === 'start').length, 1);
+        t.is(logEntries[0].initialPrompt, 'attempt-2');
+    } finally {
+        configManager.jobLogPath = origJobLogPath;
+        await rm(logTmpDir, { recursive: true, force: true });
+    }
 });
 
 

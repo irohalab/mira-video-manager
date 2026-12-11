@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 IROHA LAB
+ * Copyright 2026 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -37,6 +37,14 @@ export class FakeVideoProcessRuleRepository extends VideoProcessRuleRepository {
                 return v2.priority - v1.priority;
             })
         return Promise.resolve(result);
+    }
+
+    public async findOneOrFail(where: any): Promise<any> {
+        const rule = videoProcessRuleDict[where?.id];
+        if (!rule) {
+            throw new Error(`Rule not found: ${where?.id}`);
+        }
+        return rule;
     }
 
     private addRule(rule: VideoProcessRule): void {

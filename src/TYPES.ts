@@ -27,7 +27,9 @@ export const TYPES_VM = {
     VertexManagerFactory: Symbol.for('Factory<VertexManager>'),
     JobManager: Symbol.for('JobManager'),
     JobManagerFactory: Symbol.for('Factory<JobManager>'),
-    JobMetadataHelper: Symbol.for('JobMetadataHelper')
+    JobMetadataHelper: Symbol.for('JobMetadataHelper'),
+    LlmClient: Symbol.for('LlmClient'),
+    ConversionPlanningAgent: Symbol.for('ConversionPlanningAgent')
 };
 
 export type WebServerConfig = {
@@ -39,6 +41,25 @@ export type WebServerConfig = {
 export type s3PublicConfig = {
     videoBucket: string;
     imageBucket: string;
+};
+
+export type LlmWireApi = 'auto' | 'responses' | 'chat_completions';
+
+export type LlmReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export type LlmConfig = {
+    apiBaseUrl: string;
+    apiKey: string;
+    planningModel: string;
+    translationModel: string;
+    wireApi?: LlmWireApi;
+    reasoningEffort?: LlmReasoningEffort;
+    planningTimeoutMs: number;
+    maxPlanningTurns: number;
+    maxDryRunFailures: number;
+    requestTimeoutMs: number;
+    maxRetries: number;
+    agentExtraJobProcessMinutes: number;
 };
 
 export const EXEC_MODE_NORMAL = 'NORMAL_MODE';

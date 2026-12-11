@@ -18,7 +18,7 @@ import { ConfigManager } from '../utils/ConfigManager';
 import { Options } from 'amqplib';
 import { injectable } from 'inversify';
 import { resolve, join } from 'path';
-import { s3PublicConfig, WebServerConfig } from '../TYPES';
+import { LlmConfig, s3PublicConfig, WebServerConfig } from '../TYPES';
 import { NotImplementException } from '@irohalab/mira-shared';
 import { MikroORMOptions } from '@mikro-orm/core';
 import { PostgreSqlDriver, SqlEntityManager } from '@mikro-orm/postgresql';
@@ -129,5 +129,21 @@ export class FakeConfigManager implements ConfigManager {
 
     public albireoRPCUrl(): string {
         return 'http://localhost:8080';
+    }
+
+    public llmConfig(): LlmConfig {
+        return {
+            apiBaseUrl: 'http://localhost:11434/v1',
+            apiKey: 'test-key',
+            planningModel: 'test-planning-model',
+            translationModel: 'test-translation-model',
+            wireApi: 'auto',
+            planningTimeoutMs: 5000,
+            maxPlanningTurns: 6,
+            maxDryRunFailures: 3,
+            requestTimeoutMs: 5000,
+            maxRetries: 1,
+            agentExtraJobProcessMinutes: 15
+        };
     }
 }

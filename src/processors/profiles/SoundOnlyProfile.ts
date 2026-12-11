@@ -1,5 +1,5 @@
 /*
- * Copyright 2023 IROHA LAB
+ * Copyright 2026 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -60,8 +60,13 @@ export class SoundOnlyProfile extends BaseProfile {
     }
 
     public async getCommandArgs(): Promise<string[]> {
-        const streams = await getStreamsWithFfprobe(this.action.videoFilePath);
+        const hasExternalAudio = Boolean(this.action.audioFilePath);
+        const probeTarget = this.action.audioFilePath || this.action.videoFilePath;
+        const streams = await getStreamsWithFfprobe(probeTarget);
         const audioStreams = streams.filter(stream => stream.codec_type.toLowerCase() === 'audio');
+        if (audioStreams.length === 0) {
+            throw new Error('Could not find audio stream');
+        }
         let audioStreamIndex = -1;
         if (audioStreams.length > 1) {
             if (this._preferredTrack) {
@@ -87,14 +92,45 @@ export class SoundOnlyProfile extends BaseProfile {
                 }
             }
         }
-        let bitrate: number;
-        if (audioStreamIndex === -1) {
-            bitrate = this.getAudioChannelCount(audioStreams.find(stream => stream.disposition.default === 1)) * DEFAULT_BIT_RATE_PER_CHANNEL;
-            return [...this.getInputCommandArgs(), '-c:a', 'aac', `-b:a`, `${bitrate}k`, '-c:v', 'copy', '-strict', '-2'];
-        } else {
-            bitrate = this.getAudioChannelCount(audioStreams[audioStreamIndex]) * DEFAULT_BIT_RATE_PER_CHANNEL;
-            return [...this.getInputCommandArgs(), '-c:a', 'aac', `-b:a:${audioStreamIndex}`, `${bitrate}k`, '-c:v', 'copy', '-strict', '-2'];
-        }
+        const selectedAudio = (audioStreamIndex >= 0 ? audioStreams[audioStreamIndex] : undefined)
+            || audioStreams.find(stream => stream.disposition?.default === 1)
+            || audioStreams[0];
+        const channels = this.getAudioChannelCount(selectedAudio) || 2;
+        const bitrate = channels * DEFAULT_BIT_RATE_PER_CHANNEL;
 
+        if (hasExternalAudio) {
+            const extAudioIdx = audioStreamIndex >= 0 ? audioStreamIndex : 0;
+            return [
+                ...this.getInputCommandArgs(false),
+                '-map', '0:v:0',
+                '-map', `1:a:${extAudioIdx}`,
+                '-c:a', 'aac',
+                '-b:a', `${bitrate}k`,
+                '-c:v', 'copy',
+                '-movflags', '+faststart',
+                '-strict', '-2'
+            ];
+        }
+        if (audioStreamIndex === -1) {
+            return [
+                ...this.getInputCommandArgs(false),
+                '-c:a', 'aac',
+                '-b:a', `${bitrate}k`,
+                '-c:v', 'copy',
+                '-movflags', '+faststart',
+                '-strict', '-2'
+            ];
+        } else {
+            return [
+                ...this.getInputCommandArgs(false),
+                '-map', '0:v:0',
+                '-map', `0:a:${audioStreamIndex}`,
+                '-c:a', 'aac',
+                '-b:a', `${bitrate}k`,
+                '-c:v', 'copy',
+                '-movflags', '+faststart',
+                '-strict', '-2'
+            ];
+        }
     }
 }

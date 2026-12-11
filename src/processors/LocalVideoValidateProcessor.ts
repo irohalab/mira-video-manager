@@ -23,15 +23,20 @@ import { probeMedia } from '../utils/VideoProber';
 import { MediaContainer } from '../utils/Runtime/MediaContainer';
 import { VideoStream } from '../utils/Runtime/VideoStream';
 import { AudioStream } from '../utils/Runtime/AudioStream';
-import { injectable } from 'inversify';
-import { access, rename } from 'fs/promises';
+import { inject, injectable, optional } from 'inversify';
+import { access, copyFile, link, rename, rm } from 'fs/promises';
+import { TYPES } from '@irohalab/mira-shared';
+import { DatabaseService } from '../services/DatabaseService';
 
 @injectable()
 export class LocalVideoValidateProcessor implements VideoProcessor {
-    private _controller: AbortController | null = null;
+    private _controller: AbortController = new AbortController();
     private _logHandler: ((logChunk: string, ch: ('stdout' | 'stderr')) => void) | null = null;
 
-    constructor(private _fileManager: FileManageService) {
+    constructor(
+        private _fileManager: FileManageService,
+        @optional() @inject(TYPES.DatabaseService) private _databaseService?: DatabaseService
+    ) {
     }
 
     public async cancel(): Promise<void> {
@@ -48,9 +53,25 @@ export class LocalVideoValidateProcessor implements VideoProcessor {
     }
 
     public async prepare(jobMessage: JobMessage, vertex: Vertex): Promise<void> {
+        this._controller = new AbortController();
         const action = vertex.action as ValidateAction;
-        action.videoFilePath = this._fileManager.getLocalPath(jobMessage.videoFile.filename, jobMessage.id);
-        const outputFilename = vertex.id + '.mp4';
+        if (vertex.upstreamVertexIds && vertex.upstreamVertexIds.length > 0) {
+            if (vertex.upstreamVertexIds.length > 1) {
+                throw new Error('ValidateAction accepts at most one upstream video vertex');
+            }
+            if (!this._databaseService) {
+                throw new Error('DatabaseService is required for upstream vertex validation');
+            }
+            const verticesMap = await this._databaseService.getVertexRepository().getVertexMap(jobMessage.jobId);
+            const upstreamVertex = verticesMap?.[vertex.upstreamVertexIds[0]];
+            if (!upstreamVertex || !upstreamVertex.outputPath) {
+                throw new Error('Upstream vertex output path not found for validation');
+            }
+            action.videoFilePath = upstreamVertex.outputPath;
+        } else {
+            action.videoFilePath = this._fileManager.getLocalPath(jobMessage.videoFile.filename, jobMessage.id);
+        }
+        const outputFilename = action.outputFilename || (vertex.id + '.mp4');
         vertex.outputPath = this._fileManager.getLocalPath(outputFilename, jobMessage.id);
         return Promise.resolve(undefined);
     }
@@ -91,6 +112,10 @@ export class LocalVideoValidateProcessor implements VideoProcessor {
         const reasons: string[] = [];
         const compatibleParts: string[] = [];
 
+        if (containerPlayable && !mediaContainerInfo.isStreamable() && action?.requireStreamable) {
+            reasons.push('MP4 moov atom is placed after mdat (not faststart / not streamable)');
+        }
+
         if (!containerPlayable) {
             const formatName = containerInfo?.format_name ?? 'unknown';
             const majorBrand = containerInfo?.tags?.major_brand?.trim() || 'n/a';
@@ -117,8 +142,13 @@ export class LocalVideoValidateProcessor implements VideoProcessor {
         if (!defaultAudioInfo) {
             reasons.push('no audio stream found');
         } else if (!audioTrack.isPlayable()) {
+            const profile = defaultAudioInfo.profile ?? 'n/a';
+            const channels = defaultAudioInfo.channels ?? 'n/a';
+            const sampleRate = defaultAudioInfo.sample_rate ?? 'n/a';
             reasons.push(
-                `audio stream #${defaultAudioInfo.index} is not playable (codec_name="${defaultAudioInfo.codec_name}"; expected aac)`
+                `audio stream #${defaultAudioInfo.index} is not playable ` +
+                `(codec_name="${defaultAudioInfo.codec_name}", profile="${profile}", channels=${channels}, ` +
+                `sample_rate="${sampleRate}"; expected aac LC/HE-AAC/HE-AACv2, 1-2 channels, 8000-48000 Hz)`
             );
         } else {
             compatibleParts.push(`audio#${defaultAudioInfo.index}=${defaultAudioInfo.codec_name}(ok)`);
@@ -132,8 +162,27 @@ export class LocalVideoValidateProcessor implements VideoProcessor {
             throw new Error(`Video validation failed: ${reasons.join('; ')}${compatibleSuffix}`);
         }
 
+        if (this._controller.signal.aborted) {
+            return vertex.outputPath;
+        }
+
         if (inputPath !== vertex.outputPath) {
-            await rename(inputPath, vertex.outputPath);
+            const isPostConversion = Boolean(vertex.upstreamVertexIds && vertex.upstreamVertexIds.length > 0);
+            if (isPostConversion) {
+                // Preserve the finished upstream Convert output so pause/resume cleanup on this
+                // Validate vertex never deletes the upstream artifact.
+                await rm(vertex.outputPath, { force: true });
+                try {
+                    await link(inputPath, vertex.outputPath);
+                } catch {
+                    await copyFile(inputPath, vertex.outputPath);
+                }
+                if (this._controller.signal.aborted) {
+                    await rm(vertex.outputPath, { force: true });
+                }
+            } else {
+                await rename(inputPath, vertex.outputPath);
+            }
         }
         return vertex.outputPath;
     }

@@ -1,5 +1,5 @@
 /*
- * Copyright 2023 IROHA LAB
+ * Copyright 2026 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -35,21 +35,27 @@ export abstract class BaseProfile {
         return audioStream.channels;
     }
 
-    protected getInputCommandArgs(): string[] {
-        let cmd = [];
+    protected getInputCommandArgs(includeDefaultAudioMap: boolean = true): string[] {
+        let cmd: string[] = [];
         if (this.action.videoFilePath) {
             cmd = cmd.concat(['-i', this.action.videoFilePath]);
         }
         if (this.action.audioFilePath) {
             cmd = cmd.concat(['-i', this.action.audioFilePath]);
         }
+        if (includeDefaultAudioMap && this.action.videoFilePath && this.action.audioFilePath) {
+            cmd = cmd.concat(['-map', '0:v:0', '-map', '1:a:0']);
+        }
         if (this.action.subtitlePath) {
-            if (this.fontsDir) {
+            const effectiveFontsDir = this.action.fontsDirPath || this.fontsDir;
+            if (effectiveFontsDir) {
                 if (this.action.forceFontName) {
-                    cmd = cmd.concat(['-vf', `subtitles='${this.action.subtitlePath}':fontsdir='${this.fontsDir}':force_style='Fontname=${this.action.forceFontName}'`]);
+                    cmd = cmd.concat(['-vf', `subtitles='${this.action.subtitlePath}':fontsdir='${effectiveFontsDir}':force_style='Fontname=${this.action.forceFontName}'`]);
                 } else {
-                    cmd = cmd.concat(['-vf', `subtitles='${this.action.subtitlePath}':fontsdir='${this.fontsDir}'`]);
+                    cmd = cmd.concat(['-vf', `subtitles='${this.action.subtitlePath}':fontsdir='${effectiveFontsDir}'`]);
                 }
+            } else if (this.action.forceFontName) {
+                cmd = cmd.concat(['-vf', `subtitles='${this.action.subtitlePath}':force_style='Fontname=${this.action.forceFontName}'`]);
             } else {
                 cmd = cmd.concat(['-vf', `subtitles='${this.action.subtitlePath}'`]);
             }

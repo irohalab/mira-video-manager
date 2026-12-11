@@ -29,6 +29,8 @@ import { DatabaseService } from './services/DatabaseService';
 import { mkdir, stat } from 'fs/promises';
 import { JobStatus } from './domains/JobStatus';
 import { Job } from './entity/Job';
+import { Vertex } from './entity/Vertex';
+import { OutputArtifactMeta } from './domains/OutputArtifactMeta';
 import { basename, extname } from "path";
 import { JobApplication } from './JobApplication';
 import { SUBTITLE_EXT } from './domains/FilenameExtensionConstants';
@@ -233,10 +235,7 @@ export class JobExecutor implements JobApplication {
             try {
                 job = await this._databaseService.getJobRepository().findOne({id:finishedJobId});
                 const outputVertices = await this._databaseService.getVertexRepository().getOutputVertices(finishedJobId);
-                const outputPathList = outputVertices.map(vx => {
-                    return vx.outputPath;
-                });
-                await this.notifyFinished(job, outputPathList);
+                await this.notifyFinished(job, outputVertices);
             } catch (err) {
                 logger.error(err);
                 this._sentry.capture(err);
@@ -274,14 +273,19 @@ export class JobExecutor implements JobApplication {
     //     return normalizedOutputPath;
     // }
 
-    private async notifyFinished(job: Job, outputPathList: string[]): Promise<void> {
+    private async notifyFinished(job: Job, outputVertices: Vertex[]): Promise<void> {
         const msg = new VideoManagerMessage();
         msg.id = randomUUID();
-        msg.processedFiles = outputPathList.map((outputPath) => {
-            const remoteFile = new RemoteFile();
+        const validVertices = outputVertices.filter((vx) => Boolean(vx.outputPath));
+        msg.processedFiles = validVertices.map((vx) => {
+            const outputPath = vx.outputPath;
+            const remoteFile = new RemoteFile() as RemoteFile & { artifactMeta?: OutputArtifactMeta };
             remoteFile.filename = basename(outputPath);
             remoteFile.fileLocalPath = outputPath;
             remoteFile.fileUri = this._configManager.getFileUrl(remoteFile.filename, job.jobMessageId);
+            if (vx.action?.outputArtifact) {
+                remoteFile.artifactMeta = { ...vx.action.outputArtifact };
+            }
             return remoteFile;
         });
 
@@ -305,10 +309,12 @@ export class JobExecutor implements JobApplication {
         msg.isProcessed = job.jobMessage.jobType === JobType.NORMAL_JOB;
 
         if (this._configManager.storageType() === 'S3') {
-            for (const processedFile of msg.processedFiles) {
+            for (let i = 0; i < msg.processedFiles.length; i++) {
+                const processedFile = msg.processedFiles[i];
+                const vx = validVertices[i];
                 const ext = extname(processedFile.fileLocalPath).toLowerCase();
                 const uploadFileType = SUBTITLE_EXT.includes(ext) ? 'subtitle' : 'video';
-                processedFile.fileUri = await this.s3Service.upload(processedFile.fileLocalPath, uploadFileType);
+                processedFile.fileUri = await this.s3Service.upload(processedFile.fileLocalPath, uploadFileType, vx.id);
                 logger.info(`Uploaded ${processedFile.fileUri}`);
             }
             for (const keyframeImagePath of keyframeImagePathList) {

@@ -55,7 +55,7 @@ export class AudioExtractor implements Extractor {
 
     public async extractCMD(): Promise<string[] | null> {
         // tslint:disable-next-line:prefer-const
-        let {propertyName, propertyValueRegex, selectDefault} = this.action.extraData as ExtraData;
+        let {propertyName, propertyValueRegex, selectDefault} = (this.action.extraData || {}) as ExtraData;
         if (!propertyName || !propertyValueRegex) {
             propertyName = DEFAULT_PROPERTY;
             propertyValueRegex = DEFAULT_PROPERTY_VALUE_REGEX;
@@ -79,13 +79,13 @@ export class AudioExtractor implements Extractor {
                         audioCount++;
                         let prop = info;
                         for (const p of pvNamePaths) {
-                            prop = prop[p];
-                            if (!prop) {
+                            prop = prop?.[p];
+                            if (prop === undefined || prop === null) {
                                 break;
                             }
                         }
-                        if (typeof(prop) === 'string') {
-                            if (pvRegExp.test(prop)) {
+                        if (typeof(prop) === 'string' || typeof(prop) === 'number') {
+                            if (pvRegExp.test(String(prop))) {
                                 trackId = i;
                                 break;
                             }

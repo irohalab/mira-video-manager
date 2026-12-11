@@ -14,11 +14,11 @@
  * limitations under the License.
  */
 
-import { Action } from "../domains/Action";
 import { Entity, EntityRepositoryType, JsonType, PrimaryKey, Property } from '@mikro-orm/core';
 import { VideoProcessRuleRepository } from '../repository/VideoProcessRuleRepository';
 import { randomUUID } from 'crypto';
 import { ActionMap } from '../domains/ActionMap';
+import { AgentConfig } from '../domains/AgentConfig';
 
 @Entity({repository: () => VideoProcessRuleRepository})
 export class VideoProcessRule {
@@ -54,9 +54,22 @@ export class VideoProcessRule {
     @Property({
         type: JsonType,
         columnType: 'jsonb',
-        nullable: false
+        nullable: true
     })
-    public actions: ActionMap;
+    public actions: ActionMap | null;
+
+    @Property({
+        columnType: 'boolean',
+        default: false
+    })
+    public useAgent: boolean = false;
+
+    @Property({
+        type: JsonType,
+        columnType: 'jsonb',
+        nullable: true
+    })
+    public agentConfig: AgentConfig | null = null;
 
     @Property({
         columnType: 'integer'
