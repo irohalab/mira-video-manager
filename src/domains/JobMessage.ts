@@ -1,5 +1,5 @@
 /*
- * Copyright 2023 IROHA LAB
+ * Copyright 2026 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,13 +18,16 @@ import { MQMessage, RemoteFile } from '@irohalab/mira-shared';
 import { ActionMap } from './ActionMap';
 import { FileMapping } from '@irohalab/mira-shared/domain/FileMapping';
 import { JobType } from './JobType';
+import { AgentConfig } from './AgentConfig';
 
 export class JobMessage implements MQMessage {
     public id: string;
     public jobId: string;
     public bangumiId: string;
     public videoId: string;
-    public actions: ActionMap;
+    public actions: ActionMap | null;
+    public useAgent?: boolean = false;
+    public agentConfig?: AgentConfig | null = null;
     public videoFile: RemoteFile;
     public otherFiles: RemoteFile[];
     public fileMapping?: FileMapping;

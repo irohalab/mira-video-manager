@@ -1,5 +1,5 @@
 /*
- * Copyright 2023 IROHA LAB
+ * Copyright 2026 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,4 +20,5 @@ import { ActionType } from './ActionType';
 export class ValidateAction extends Action {
     public type = ActionType.Validate;
     public videoFilePath: string;
+    public requireStreamable?: boolean;
 }

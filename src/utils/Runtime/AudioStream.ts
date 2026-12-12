@@ -16,12 +16,62 @@
 
 import { AudioStreamInfo } from '../../domains/Media/StreamInfo';
 
+/**
+ * AAC profiles universally supported across 2026 desktop & mobile HTML5 <video> players
+ * (Chrome, Safari/iOS, Firefox, Edge, Android MediaCodec).
+ * Excludes xHE-AAC/USAC (unsupported in Firefox/Chromium Linux), AAC-LD/ELD (conferencing only),
+ * and legacy Main/SSR/LTP profiles.
+ */
+const PLAYABLE_AAC_PROFILES: ReadonlySet<string> = new Set([
+    'lc',
+    'he-aac',
+    'he-aacv2'
+]);
+
+/**
+ * Standard MPEG-4 audio sample rates universally decoded on web & mobile hardware decoders (<= 48 kHz).
+ */
+const PLAYABLE_SAMPLE_RATES: ReadonlySet<number> = new Set([
+    8000,
+    11025,
+    12000,
+    16000,
+    22050,
+    24000,
+    32000,
+    44100,
+    48000
+]);
+
 export class AudioStream {
     constructor(private _info: AudioStreamInfo | null) {
     }
 
     public isPlayable(): boolean {
-        return Boolean(this._info) && this._info.codec_name === 'aac';
+        if (!this._info || this._info.codec_name !== 'aac') {
+            return false;
+        }
+
+        if (this._info.profile !== undefined && this._info.profile !== null && this._info.profile !== '') {
+            if (!PLAYABLE_AAC_PROFILES.has(this._info.profile.trim().toLowerCase())) {
+                return false;
+            }
+        }
+
+        if (this._info.channels !== undefined && this._info.channels !== null) {
+            if (this._info.channels < 1 || this._info.channels > 2) {
+                return false;
+            }
+        }
+
+        if (this._info.sample_rate !== undefined && this._info.sample_rate !== null && this._info.sample_rate !== '') {
+            const sampleRate = Number(this._info.sample_rate);
+            if (!Number.isFinite(sampleRate) || !PLAYABLE_SAMPLE_RATES.has(sampleRate)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public getInfo(): AudioStreamInfo | null {

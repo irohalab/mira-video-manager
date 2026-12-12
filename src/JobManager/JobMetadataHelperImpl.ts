@@ -52,6 +52,9 @@ export class JobMetadataHelperImpl implements JobMetadataHelper {
         jobLogger.info('Start to process metadata');
         const videoVertex = Object.keys(vertexMap).map(vtxId => vertexMap[vtxId])
             .find((vertex: Vertex) => {
+                if (vertex.action?.outputArtifact) {
+                    return vertex.action.outputArtifact.kind === 'video' && IsVideoFileContainer(vertex.outputPath);
+                }
                 return vertex.downstreamVertexIds.length === 0
                     && IsVideoFileContainer(vertex.outputPath);
             });

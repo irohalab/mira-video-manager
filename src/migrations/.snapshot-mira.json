@@ -11,9 +11,15 @@
           "type": "uuid",
           "unsigned": false,
           "autoincrement": false,
-          "primary": false,
+          "primary": true,
           "nullable": false,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
           "default": "uuid_generate_v4()",
+          "comment": null,
+          "enumItems": [],
           "mappedType": "uuid"
         },
         "jobMessageId": {
@@ -23,6 +29,13 @@
           "autoincrement": false,
           "primary": false,
           "nullable": false,
+          "unique": false,
+          "length": 255,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "string"
         },
         "jobMessage": {
@@ -32,6 +45,13 @@
           "autoincrement": false,
           "primary": false,
           "nullable": false,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "json"
         },
         "actionMap": {
@@ -40,7 +60,14 @@
           "unsigned": false,
           "autoincrement": false,
           "primary": false,
-          "nullable": false,
+          "nullable": true,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "json"
         },
         "status": {
@@ -50,7 +77,12 @@
           "autoincrement": false,
           "primary": false,
           "nullable": false,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
           "default": "'Queueing'",
+          "comment": null,
           "enumItems": [
             "Queueing",
             "Running",
@@ -69,37 +101,78 @@
           "autoincrement": false,
           "primary": false,
           "nullable": true,
+          "unique": false,
+          "length": 255,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "string"
         },
         "createTime": {
           "name": "createTime",
-          "type": "timestamp",
+          "type": "timestamp(6)",
           "unsigned": false,
           "autoincrement": false,
           "primary": false,
           "nullable": false,
+          "unique": false,
           "length": 6,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "datetime"
         },
         "startTime": {
           "name": "startTime",
-          "type": "timestamp",
+          "type": "timestamp(6)",
           "unsigned": false,
           "autoincrement": false,
           "primary": false,
           "nullable": true,
+          "unique": false,
           "length": 6,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "datetime"
         },
         "finishedTime": {
           "name": "finishedTime",
-          "type": "timestamp",
+          "type": "timestamp(6)",
           "unsigned": false,
           "autoincrement": false,
           "primary": false,
           "nullable": true,
+          "unique": false,
           "length": 6,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "datetime"
+        },
+        "cleaned": {
+          "name": "cleaned",
+          "type": "bool",
+          "unsigned": false,
+          "autoincrement": false,
+          "primary": false,
+          "nullable": false,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
+          "default": "false",
+          "comment": null,
+          "enumItems": [],
+          "mappedType": "boolean"
         },
         "metadata": {
           "name": "metadata",
@@ -108,34 +181,47 @@
           "autoincrement": false,
           "primary": false,
           "nullable": true,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "json"
-        },
-        "cleaned": {
-          "name": "cleaned",
-          "type": "boolean",
-          "unsigned": false,
-          "autoincrement": false,
-          "primary": false,
-          "nullable": false,
-          "default": "false",
-          "mappedType": "boolean"
         }
       },
       "name": "job",
       "schema": "public",
       "indexes": [
         {
-          "keyName": "job_pkey",
           "columnNames": [
             "id"
           ],
           "composite": false,
-          "primary": true,
-          "unique": true
+          "constraint": false,
+          "keyName": "job_pkey",
+          "unique": true,
+          "primary": true
         }
       ],
       "checks": [],
-      "foreignKeys": {}
+      "foreignKeys": {},
+      "nativeEnums": {
+        "job_status_enum": {
+          "name": "job_status_enum",
+          "schema": "public",
+          "items": [
+            "Queueing",
+            "Running",
+            "Finished",
+            "UnrecoverableError",
+            "Pause",
+            "Canceled"
+          ]
+        }
+      },
+      "comment": null
     },
     {
       "columns": {
@@ -144,19 +230,31 @@
           "type": "uuid",
           "unsigned": false,
           "autoincrement": false,
-          "primary": false,
+          "primary": true,
           "nullable": false,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
           "default": "uuid_generate_v4()",
+          "comment": null,
+          "enumItems": [],
           "mappedType": "uuid"
         },
         "expire": {
           "name": "expire",
-          "type": "timestamp",
+          "type": "timestamp(6)",
           "unsigned": false,
           "autoincrement": false,
           "primary": false,
           "nullable": false,
+          "unique": false,
           "length": 6,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "datetime"
         }
       },
@@ -164,17 +262,33 @@
       "schema": "public",
       "indexes": [
         {
-          "keyName": "session_pkey",
           "columnNames": [
             "id"
           ],
           "composite": false,
-          "primary": true,
-          "unique": true
+          "constraint": false,
+          "keyName": "session_pkey",
+          "unique": true,
+          "primary": true
         }
       ],
       "checks": [],
-      "foreignKeys": {}
+      "foreignKeys": {},
+      "nativeEnums": {
+        "job_status_enum": {
+          "name": "job_status_enum",
+          "schema": "public",
+          "items": [
+            "Queueing",
+            "Running",
+            "Finished",
+            "UnrecoverableError",
+            "Pause",
+            "Canceled"
+          ]
+        }
+      },
+      "comment": null
     },
     {
       "columns": {
@@ -183,9 +297,15 @@
           "type": "uuid",
           "unsigned": false,
           "autoincrement": false,
-          "primary": false,
+          "primary": true,
           "nullable": false,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
           "default": "uuid_generate_v4()",
+          "comment": null,
+          "enumItems": [],
           "mappedType": "uuid"
         },
         "jobId": {
@@ -195,6 +315,13 @@
           "autoincrement": false,
           "primary": false,
           "nullable": false,
+          "unique": false,
+          "length": 255,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "string"
         },
         "status": {
@@ -204,6 +331,12 @@
           "autoincrement": false,
           "primary": false,
           "nullable": false,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
           "enumItems": [
             "Pending",
             "Running",
@@ -220,6 +353,13 @@
           "autoincrement": false,
           "primary": false,
           "nullable": false,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "json"
         },
         "downstreamVertexIds": {
@@ -229,6 +369,13 @@
           "autoincrement": false,
           "primary": false,
           "nullable": false,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "json"
         },
         "outputPath": {
@@ -238,6 +385,13 @@
           "autoincrement": false,
           "primary": false,
           "nullable": true,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "text"
         },
         "action": {
@@ -247,6 +401,13 @@
           "autoincrement": false,
           "primary": false,
           "nullable": false,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "json"
         },
         "actionType": {
@@ -256,6 +417,12 @@
           "autoincrement": false,
           "primary": false,
           "nullable": false,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
           "enumItems": [
             "convert",
             "copy",
@@ -268,22 +435,34 @@
         },
         "startTime": {
           "name": "startTime",
-          "type": "timestamp",
+          "type": "timestamp(6)",
           "unsigned": false,
           "autoincrement": false,
           "primary": false,
           "nullable": true,
+          "unique": false,
           "length": 6,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "datetime"
         },
         "finishedTime": {
           "name": "finishedTime",
-          "type": "timestamp",
+          "type": "timestamp(6)",
           "unsigned": false,
           "autoincrement": false,
           "primary": false,
           "nullable": true,
+          "unique": false,
           "length": 6,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "datetime"
         },
         "error": {
@@ -293,6 +472,13 @@
           "autoincrement": false,
           "primary": false,
           "nullable": true,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "json"
         }
       },
@@ -300,17 +486,33 @@
       "schema": "public",
       "indexes": [
         {
-          "keyName": "vertex_pkey",
           "columnNames": [
             "id"
           ],
           "composite": false,
-          "primary": true,
-          "unique": true
+          "constraint": false,
+          "keyName": "vertex_pkey",
+          "unique": true,
+          "primary": true
         }
       ],
       "checks": [],
-      "foreignKeys": {}
+      "foreignKeys": {},
+      "nativeEnums": {
+        "job_status_enum": {
+          "name": "job_status_enum",
+          "schema": "public",
+          "items": [
+            "Queueing",
+            "Running",
+            "Finished",
+            "UnrecoverableError",
+            "Pause",
+            "Canceled"
+          ]
+        }
+      },
+      "comment": null
     },
     {
       "columns": {
@@ -319,9 +521,15 @@
           "type": "uuid",
           "unsigned": false,
           "autoincrement": false,
-          "primary": false,
+          "primary": true,
           "nullable": false,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
           "default": "uuid_generate_v4()",
+          "comment": null,
+          "enumItems": [],
           "mappedType": "uuid"
         },
         "name": {
@@ -331,6 +539,13 @@
           "autoincrement": false,
           "primary": false,
           "nullable": true,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "text"
         },
         "bangumiId": {
@@ -340,6 +555,13 @@
           "autoincrement": false,
           "primary": false,
           "nullable": true,
+          "unique": false,
+          "length": 255,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "string"
         },
         "videoFileId": {
@@ -349,6 +571,13 @@
           "autoincrement": false,
           "primary": false,
           "nullable": true,
+          "unique": false,
+          "length": 255,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "string"
         },
         "condition": {
@@ -358,6 +587,13 @@
           "autoincrement": false,
           "primary": false,
           "nullable": true,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "text"
         },
         "actions": {
@@ -366,34 +602,110 @@
           "unsigned": false,
           "autoincrement": false,
           "primary": false,
-          "nullable": false,
+          "nullable": true,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "json"
         },
         "priority": {
           "name": "priority",
-          "type": "integer",
+          "type": "int4",
           "unsigned": false,
           "autoincrement": false,
           "primary": false,
           "nullable": false,
+          "unique": false,
+          "length": null,
+          "precision": 32,
+          "scale": 0,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
           "mappedType": "integer"
+        },
+        "useAgent": {
+          "name": "useAgent",
+          "type": "bool",
+          "unsigned": false,
+          "autoincrement": false,
+          "primary": false,
+          "nullable": false,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
+          "default": "false",
+          "comment": null,
+          "enumItems": [],
+          "mappedType": "boolean"
+        },
+        "agentConfig": {
+          "name": "agentConfig",
+          "type": "jsonb",
+          "unsigned": false,
+          "autoincrement": false,
+          "primary": false,
+          "nullable": true,
+          "unique": false,
+          "length": null,
+          "precision": null,
+          "scale": null,
+          "default": null,
+          "comment": null,
+          "enumItems": [],
+          "mappedType": "json"
         }
       },
       "name": "video_process_rule",
       "schema": "public",
       "indexes": [
         {
-          "keyName": "video_process_rule_pkey",
           "columnNames": [
             "id"
           ],
           "composite": false,
-          "primary": true,
-          "unique": true
+          "constraint": false,
+          "keyName": "video_process_rule_pkey",
+          "unique": true,
+          "primary": true
         }
       ],
       "checks": [],
-      "foreignKeys": {}
+      "foreignKeys": {},
+      "nativeEnums": {
+        "job_status_enum": {
+          "name": "job_status_enum",
+          "schema": "public",
+          "items": [
+            "Queueing",
+            "Running",
+            "Finished",
+            "UnrecoverableError",
+            "Pause",
+            "Canceled"
+          ]
+        }
+      },
+      "comment": null
     }
-  ]
+  ],
+  "nativeEnums": {
+    "job_status_enum": {
+      "name": "job_status_enum",
+      "schema": "public",
+      "items": [
+        "Queueing",
+        "Running",
+        "Finished",
+        "UnrecoverableError",
+        "Pause",
+        "Canceled"
+      ]
+    }
+  }
 }

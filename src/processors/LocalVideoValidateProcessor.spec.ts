@@ -262,3 +262,105 @@ test('falls back to vertex.outputPath when source file was already renamed in an
     t.is(secondOutput, firstOutput);
     t.true(await fileManager.checkExists(`${vertex.id}.mp4`, job.id));
 });
+
+test('validates upstream Convert vertex outputPath in NORMAL_JOB mode and enforces requireStreamable when enabled', async t => {
+    const fileManager = t.context.container.get(FileManageService);
+    const dbService = t.context.container.get<any>(TYPES.DatabaseService);
+    const vxRepo = dbService.getVertexRepository();
+
+    const job = new JobMessage();
+    job.id = randomUUID();
+    job.jobId = randomUUID();
+    job.downloadAppId = 'test_instance';
+    job.videoFile = new RemoteFile();
+    job.videoFile.filename = 'raw.mkv';
+    job.videoFile.fileLocalPath = incompatibleMkv;
+    await fileManager.downloadFile(job.videoFile, job.downloadAppId, job.id);
+
+    // Simulate upstream Convert vertex producing a playable faststart MP4
+    const convertedFile = new RemoteFile();
+    convertedFile.filename = 'converted.mp4';
+    convertedFile.fileLocalPath = playableUnicodeMp4;
+    const convertedLocalPath = await fileManager.downloadFile(convertedFile, job.downloadAppId, job.id);
+
+    const upVertex = new Vertex();
+    upVertex.jobId = job.jobId;
+    upVertex.actionType = ActionType.Convert;
+    upVertex.outputPath = convertedLocalPath;
+    await vxRepo.save(upVertex);
+
+    const valAction = new ValidateAction();
+    valAction.requireStreamable = true;
+    const valVertex = new Vertex();
+    valVertex.jobId = job.jobId;
+    valVertex.action = valAction;
+    valVertex.actionType = ActionType.Validate;
+    valVertex.upstreamVertexIds = [upVertex.id];
+    await vxRepo.save(valVertex);
+
+    const processor = t.context.container.get(LocalVideoValidateProcessor);
+    await processor.prepare(job, valVertex);
+    const outPath = await processor.process(valVertex);
+    await processor.dispose();
+
+    t.is(basename(outPath), `${valVertex.id}.mp4`);
+    t.true(await fileManager.checkExists(`${valVertex.id}.mp4`, job.id));
+    // Post-conversion Validate preserves the upstream Convert artifact on disk so pause/resume
+    // cleanup on the Validate vertex never strands the finished Convert vertex without its output.
+    t.true(await fileManager.checkExists('converted.mp4', job.id));
+    await fileManager.localRemove(outPath);
+    t.true(await fileManager.checkExists('converted.mp4', job.id));
+
+    const resumedValVertex = new Vertex();
+    resumedValVertex.jobId = job.jobId;
+    resumedValVertex.action = Object.assign(new ValidateAction(), { requireStreamable: true });
+    resumedValVertex.actionType = ActionType.Validate;
+    resumedValVertex.upstreamVertexIds = [upVertex.id];
+    await vxRepo.save(resumedValVertex);
+
+    const resumedProcessor = t.context.container.get(LocalVideoValidateProcessor);
+    await resumedProcessor.prepare(job, resumedValVertex);
+    const resumedOut = await resumedProcessor.process(resumedValVertex);
+    await resumedProcessor.dispose();
+    t.true(await fileManager.checkExists(basename(resumedOut), job.id));
+
+    // Canceling a running validator prevents file mutations after probe completes
+    const canceledValVertex = new Vertex();
+    canceledValVertex.jobId = job.jobId;
+    canceledValVertex.action = Object.assign(new ValidateAction(), { requireStreamable: true });
+    canceledValVertex.actionType = ActionType.Validate;
+    canceledValVertex.upstreamVertexIds = [upVertex.id];
+    await vxRepo.save(canceledValVertex);
+
+    const canceledProcessor = t.context.container.get(LocalVideoValidateProcessor);
+    await canceledProcessor.prepare(job, canceledValVertex);
+    await canceledProcessor.cancel();
+    await canceledProcessor.process(canceledValVertex);
+    t.false(await fileManager.checkExists(`${canceledValVertex.id}.mp4`, job.id));
+    t.true(await fileManager.checkExists('converted.mp4', job.id));
+
+    // When requireStreamable=true, non-faststart MP4 fails validation
+    const nonStreamableJob = new JobMessage();
+    nonStreamableJob.id = randomUUID();
+    nonStreamableJob.jobId = randomUUID();
+    nonStreamableJob.downloadAppId = 'test_instance';
+    nonStreamableJob.videoFile = new RemoteFile();
+    nonStreamableJob.videoFile.filename = basename(multiAudioCoverArtNonFaststartMp4);
+    nonStreamableJob.videoFile.fileLocalPath = multiAudioCoverArtNonFaststartMp4;
+    await fileManager.downloadFile(nonStreamableJob.videoFile, nonStreamableJob.downloadAppId, nonStreamableJob.id);
+
+    const strictValAction = new ValidateAction();
+    strictValAction.requireStreamable = true;
+    const strictVertex = new Vertex();
+    strictVertex.jobId = nonStreamableJob.jobId;
+    strictVertex.action = strictValAction;
+    strictVertex.actionType = ActionType.Validate;
+
+    const strictProcessor = t.context.container.get(LocalVideoValidateProcessor);
+    await strictProcessor.prepare(nonStreamableJob, strictVertex);
+    await t.throwsAsync(() => strictProcessor.process(strictVertex), {
+        message: /not faststart \/ not streamable/
+    });
+    await strictProcessor.dispose();
+});
+

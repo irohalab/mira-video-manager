@@ -17,7 +17,7 @@
 import { inject, injectable } from 'inversify';
 import { ConfigManager } from '../utils/ConfigManager';
 import { URL } from 'url';
-import { copyFile, mkdir, readdir, rmdir, stat, unlink } from 'fs/promises';
+import { copyFile, mkdir, rm, stat } from 'fs/promises';
 import { dirname, join } from 'path';
 import { createWriteStream } from 'fs';
 import { finished } from 'stream/promises';
@@ -93,12 +93,7 @@ export class FileManageService {
     public async cleanUpFiles(jobMessageId: string): Promise<void> {
         const tempDir = join(this._configManager.videoFileTempDir(), jobMessageId);
         try {
-            const files = await readdir(tempDir);
-            for (const file of files) {
-                await unlink(join(tempDir, file));
-            }
-            // remove the temp folder
-            await rmdir(tempDir);
+            await rm(tempDir, { recursive: true });
         } catch (err) {
             this._sentry.capture(err);
             logger.error(err);
@@ -107,7 +102,7 @@ export class FileManageService {
 
     public async localRemove(filePath: string): Promise<boolean> {
         try {
-            await unlink(filePath);
+            await rm(filePath, { recursive: true });
             return true;
         } catch (err) {
             this._sentry.capture(err);

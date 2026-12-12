@@ -99,12 +99,12 @@ export class ImageSubtitleProfile extends BaseProfile {
                 throw new Error('Could not find audio stream in audioFilePath');
             }
             audioMapArgs.push('-map', `1:${externalAudio.index}`);
-            audioCodecArgs.push('-c:a', new AudioStream(externalAudio).isPlayable() ? 'copy' : 'aac');
+            this.appendAudioCodecArgs(externalAudio, audioCodecArgs);
         } else {
             const audioStream = this.findAudioStream(streams, mediaContainer);
             if (audioStream) {
                 audioMapArgs.push('-map', `0:${audioStream.index}`);
-                audioCodecArgs.push('-c:a', new AudioStream(audioStream).isPlayable() ? 'copy' : 'aac');
+                this.appendAudioCodecArgs(audioStream, audioCodecArgs);
             }
         }
 
@@ -119,6 +119,20 @@ export class ImageSubtitleProfile extends BaseProfile {
             ...audioCodecArgs,
             '-strict', '-2'
         ];
+    }
+
+    private appendAudioCodecArgs(audio: AudioStreamInfo, audioCodecArgs: string[]): void {
+        if (new AudioStream(audio).isPlayable()) {
+            audioCodecArgs.push('-c:a', 'copy');
+            return;
+        }
+        audioCodecArgs.push('-c:a', 'aac');
+        if (audio.channels !== undefined && audio.channels > 2) {
+            audioCodecArgs.push('-ac', '2');
+        }
+        if (audio.sample_rate && Number(audio.sample_rate) > 48000) {
+            audioCodecArgs.push('-ar', '48000');
+        }
     }
 
     private findImageSubtitleStream(streams: StreamInfo[]): SubtitleStreamInfo {

@@ -16,7 +16,7 @@
 
 import test from 'ava';
 import 'reflect-metadata';
-import { mkdir, rm, writeFile } from 'fs/promises';
+import { mkdir, rm, stat, writeFile } from 'fs/promises';
 import { Container } from 'inversify';
 import { ConfigManager } from '../utils/ConfigManager';
 import { FakeConfigManager } from '../test-helpers/FakeConfigManager';
@@ -107,6 +107,29 @@ test('download S3 URI through S3 service', async t => {
 
     t.is(downloadedUri, remoteFile.fileUri);
     t.true(await fileManager.checkExists(testVideoFilename, messageId));
+});
+
+test('cleanUpFiles and localRemove recursively remove job font and archive subdirectories', async t => {
+    const context = t.context as Cx;
+    const fileManager = context.container.get<FileManageService>(FileManageService);
+    const messageId = uuid4();
+    const jobDir = join(context.videoTempPath, messageId);
+    const fontsSubdir = join(jobDir, 'vx1-fonts');
+    const archiveSubdir = join(jobDir, 'unrar-sub');
+
+    await mkdir(fontsSubdir, { recursive: true });
+    await mkdir(archiveSubdir, { recursive: true });
+    await writeFile(join(jobDir, 'video.mp4'), 'video');
+    await writeFile(join(fontsSubdir, 'CustomFont.ttf'), 'font-bytes');
+    await writeFile(join(archiveSubdir, 'ep01.ass'), 'sub-bytes');
+
+    // localRemove handles non-empty directories (e.g. vertex cancel/resume cleanup) and missing paths
+    t.true(await fileManager.localRemove(archiveSubdir));
+    t.false(await fileManager.localRemove(join(jobDir, 'does-not-exist')));
+
+    // cleanUpFiles removes the entire job directory including nested font directories
+    await fileManager.cleanUpFiles(messageId);
+    await t.throwsAsync(() => stat(jobDir), { code: 'ENOENT' });
 });
 
 // TODO: write test download from network.

@@ -36,6 +36,9 @@ import {
 } from '@irohalab/mira-shared';
 import { ActionType } from '../../domains/ActionType';
 import { ExtractAction } from '../../domains/ExtractAction';
+import { validateAndNormalizeAgentConfig } from '../../domains/AgentConfig';
+import { RuleValidationError } from '../../domains/RuleValidationError';
+import { NotFoundError } from '@mikro-orm/core';
 import { DatabaseService } from '../../services/DatabaseService';
 import { getStdLogger } from '../../utils/Logger';
 import { ConfigManager } from '../../utils/ConfigManager';
@@ -89,24 +92,26 @@ export class RuleController extends BaseHttpController implements interfaces.Con
 
     @httpPost('/')
     public async addRule(req: Request): Promise<IHttpActionResult> {
-        const rule = req.body as VideoProcessRule;
+        const payload = req.body as VideoProcessRule;
         try {
-            if (rule.condition) {
-                const conditionParser = new ConditionParser(rule.condition, null, null);
-                conditionParser.tokenCheck();
+            if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+                throw new RuleValidationError('Request body must be a JSON object');
             }
+            if (payload.priority !== undefined && payload.priority !== null &&
+                (typeof payload.priority !== 'number' || !Number.isInteger(payload.priority))) {
+                throw new RuleValidationError('rule.priority must be an integer');
+            }
+            const rule = new VideoProcessRule();
+            if (payload.id) {
+                rule.id = payload.id;
+            }
+            rule.name = payload.name;
+            rule.bangumiId = payload.bangumiId;
+            rule.videoFileId = payload.videoFileId;
+            rule.condition = payload.condition;
+            rule.priority = payload.priority ?? 0;
+            this.validateAndApplyRuleMode(rule, payload);
 
-            if (rule.actions) {
-                Object.keys(rule.actions).forEach(actId => {
-                    const action = rule.actions[actId];
-                    // auto correction for extractId
-                    if (action && action.type === ActionType.Extract && !(action as ExtractAction).extractorId) {
-                        throw new Error('No extractorId');
-                    }
-                });
-            } else {
-                return JsonResultFactory(400);
-            }
             const result = await this._databaseService.getVideoProcessRuleRepository(true).save(rule);
             return this.json({
                 data: result,
@@ -114,8 +119,11 @@ export class RuleController extends BaseHttpController implements interfaces.Con
             });
         } catch (ex) {
             logger.warn(ex);
-            if (ex.message && ex.message === 'No extractorId') {
-                return JsonResultFactory(400);
+            if (this.isClientRuleError(ex)) {
+                return JsonResultFactory(400, {
+                    message: ex.message,
+                    status: 1
+                });
             }
             return JsonResultFactory(500);
         }
@@ -124,14 +132,23 @@ export class RuleController extends BaseHttpController implements interfaces.Con
     @httpPut('/:id')
     public async updateRule(req: Request): Promise<IHttpActionResult> {
         const ruleId = req.params.id;
-        const updateRule = req.body;
+        const updateRule = req.body as Partial<VideoProcessRule>;
         try {
+            if (!updateRule || typeof updateRule !== 'object' || Array.isArray(updateRule)) {
+                throw new RuleValidationError('Request body must be a JSON object');
+            }
+            if (updateRule.priority !== undefined && updateRule.priority !== null &&
+                (typeof updateRule.priority !== 'number' || !Number.isInteger(updateRule.priority))) {
+                throw new RuleValidationError('rule.priority must be an integer');
+            }
             const repo = this._databaseService.getVideoProcessRuleRepository(true);
             const rule = await repo.findOneOrFail({ id: ruleId });
             rule.name = updateRule.name;
             rule.condition = updateRule.condition;
-            rule.actions = updateRule.actions;
-            rule.priority = updateRule.priority;
+            if (updateRule.priority !== undefined && updateRule.priority !== null) {
+                rule.priority = updateRule.priority;
+            }
+            this.validateAndApplyRuleMode(rule, updateRule);
             await repo.save(rule);
             return this.json({
                 status: 0,
@@ -139,6 +156,18 @@ export class RuleController extends BaseHttpController implements interfaces.Con
             });
         } catch (ex) {
             logger.warn(ex);
+            if (this.isClientRuleError(ex)) {
+                return JsonResultFactory(400, {
+                    message: ex.message,
+                    status: 1
+                });
+            }
+            if (ex instanceof NotFoundError) {
+                return JsonResultFactory(404, {
+                    message: ex.message,
+                    status: 1
+                });
+            }
             return JsonResultFactory(500);
         }
     }
@@ -228,6 +257,56 @@ export class RuleController extends BaseHttpController implements interfaces.Con
         convertMessage.otherFiles = [];
         await this._mqService.publish(DOWNLOAD_MESSAGE_EXCHANGE, KEY_DOWNLOAD_MESSAGE, convertMessage);
         return this.json({'message': 'OK', status: 0});
+    }
+
+    private validateAndApplyRuleMode(rule: VideoProcessRule, payload: Partial<VideoProcessRule>): void {
+        if (payload.condition !== undefined && payload.condition !== null) {
+            if (typeof payload.condition !== 'string') {
+                throw new RuleValidationError('rule.condition must be a string or null');
+            }
+            if (payload.condition.length > 0) {
+                try {
+                    const conditionParser = new ConditionParser(payload.condition, null, null);
+                    conditionParser.tokenCheck();
+                } catch (condEx) {
+                    throw new RuleValidationError(
+                        `Invalid rule condition: ${(condEx as Error)?.message || String(condEx)}`
+                    );
+                }
+            }
+        }
+        if (payload.useAgent === true) {
+            rule.useAgent = true;
+            rule.agentConfig = validateAndNormalizeAgentConfig(payload.agentConfig);
+            rule.actions = null;
+            return;
+        }
+        if (payload.useAgent !== undefined && payload.useAgent !== false) {
+            throw new RuleValidationError('useAgent must be a boolean');
+        }
+        rule.useAgent = false;
+        rule.agentConfig = null;
+        if (!payload.actions || typeof payload.actions !== 'object' || Array.isArray(payload.actions)) {
+            throw new RuleValidationError('actions must be a non-empty ActionMap object when useAgent is false');
+        }
+        const actionKeys = Object.keys(payload.actions);
+        if (actionKeys.length === 0) {
+            throw new RuleValidationError('actions cannot be empty when useAgent is false');
+        }
+        for (const actId of actionKeys) {
+            const action = payload.actions[actId];
+            if (!action || typeof action !== 'object' || Array.isArray(action)) {
+                throw new RuleValidationError(`Action "${actId}" must be a valid action object`);
+            }
+            if (action.type === ActionType.Extract && !(action as ExtractAction).extractorId) {
+                throw new RuleValidationError(`Extract action "${actId}" is missing required extractorId`);
+            }
+        }
+        rule.actions = payload.actions;
+    }
+
+    private isClientRuleError(ex: unknown): ex is RuleValidationError | TokenCheckException {
+        return ex instanceof RuleValidationError || ex instanceof TokenCheckException;
     }
 
     private async readFontName(fontPath: string): Promise<string> {

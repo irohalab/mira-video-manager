@@ -28,7 +28,9 @@ import { Server as SocketIOServer } from 'socket.io';
 import { interfaces, InversifySocketServer, TYPE } from 'inversify-socket-utils';
 import { JobLogController } from './socket-controller/JobLogController';
 import { VertexLogController } from './socket-controller/VertexLogController';
+import { AgentLogController } from './socket-controller/AgentLogController';
 import { JobReconciliationService } from '../services/JobReconciliationService';
+import { S3Service } from '../services/S3Service';
 
 export const JOB_EXECUTOR = 'JOB_EXECUTOR';
 export const API_SERVER = 'API_SERVER';
@@ -47,9 +49,13 @@ export function bootstrap(container: Container, startAs: string): HttpServer {
         // tslint:disable-next-line:no-var-requires
         require('./controller/JobController');
 
+        if (!container.isBound(S3Service)) {
+            container.bind<S3Service>(S3Service).toSelf().inSingletonScope();
+        }
         container.bind<JobReconciliationService>(JobReconciliationService).toSelf().inSingletonScope();
         container.bind<interfaces.Controller>(TYPE.Controller).to(JobLogController).whenTargetNamed('JobLogController');
         container.bind<interfaces.Controller>(TYPE.Controller).to(VertexLogController).whenTargetNamed('VertexLogController');
+        container.bind<interfaces.Controller>(TYPE.Controller).to(AgentLogController).whenTargetNamed('AgentLogController');
     } else {
         throw new Error('START_AS env not correct');
     }

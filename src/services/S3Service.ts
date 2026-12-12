@@ -22,6 +22,7 @@ import {
     CompletedPart, CompleteMultipartUploadCommand,
     CreateBucketCommand,
     CreateMultipartUploadCommand, GetObjectCommand,
+    HeadObjectCommand,
     ListBucketsCommand,
     PutObjectCommand,
     S3Client, UploadPartCommand
@@ -126,6 +127,62 @@ export class S3Service {
         return MIME_TYPES_BY_EXT[ext] || 'application/octet-stream';
     }
 
+    public static buildObjectKey(localFilePath: string, keyPrefix?: string): string {
+        const fileBase = basename(localFilePath);
+        if (keyPrefix && !fileBase.startsWith(keyPrefix)) {
+            return `${keyPrefix}-${fileBase}`;
+        }
+        return fileBase;
+    }
+
+    public async objectExists(bucketName: string, key: string): Promise<boolean> {
+        if (this.configManager.storageType() !== 'S3' || !this.s3Client) {
+            return false;
+        }
+        try {
+            await this.s3Client.send(new HeadObjectCommand({
+                Bucket: bucketName,
+                Key: key
+            }));
+            return true;
+        } catch (err: any) {
+            const status = err?.$metadata?.httpStatusCode;
+            if (err?.name === 'NotFound' || err?.name === 'NoSuchKey' || status === 404) {
+                return false;
+            }
+            throw err;
+        }
+    }
+
+    public async resolveExistingObjectKey(
+        bucketName: string,
+        localFilePath: string,
+        keyPrefix?: string,
+        preferPrefixedFallback: boolean = false
+    ): Promise<string> {
+        const legacyKey = basename(localFilePath);
+        const prefixedKey = S3Service.buildObjectKey(localFilePath, keyPrefix);
+        if (!keyPrefix || prefixedKey === legacyKey) {
+            return prefixedKey;
+        }
+        if (this.configManager.storageType() !== 'S3' || !this.s3Client) {
+            return preferPrefixedFallback ? prefixedKey : legacyKey;
+        }
+        try {
+            if (await this.objectExists(bucketName, prefixedKey)) {
+                return prefixedKey;
+            }
+            if (await this.objectExists(bucketName, legacyKey)) {
+                return legacyKey;
+            }
+        } catch (err) {
+            logger.warn(
+                `Failed to check S3 object existence for ${localFilePath}, using fallback key: ${(err as Error)?.message || err}`
+            );
+        }
+        return preferPrefixedFallback ? prefixedKey : legacyKey;
+    }
+
     public async ensureBuckets(): Promise<void> {
         if (this.configManager.storageType() !== 'S3') {
             return null;
@@ -135,7 +192,7 @@ export class S3Service {
         await this.ensureBucket(imageBucket);
     }
 
-    public async upload(localFilePath: string, fileType: S3UploadFileType): Promise<string> {
+    public async upload(localFilePath: string, fileType: S3UploadFileType, keyPrefix?: string): Promise<string> {
         if (this.configManager.storageType() !== 'S3') {
             return null;
         }
@@ -148,7 +205,7 @@ export class S3Service {
             throw new Error('Unsupported fileType : ' + fileType);
         }
 
-        const s3Key = basename(localFilePath);
+        const s3Key = S3Service.buildObjectKey(localFilePath, keyPrefix);
         const contentType = S3Service.getContentType(localFilePath);
 
         try {
