@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 
-import { mkdir, rm } from 'fs/promises';
+import { access, mkdir, rm } from 'fs/promises';
+import { Font, FontCollection, open as openFont } from 'fontkit';
 import { join, resolve } from 'path';
 import { Container } from 'inversify';
 import { ConfigManager } from '../utils/ConfigManager';
@@ -105,4 +106,32 @@ export function createJob(jobExecutorId: string, jobStatus: JobStatus): Job {
         [a3.id]: a3
     };
     return job;
+}
+
+const SYSTEM_TEST_FONT_CANDIDATES = [
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+    '/usr/share/fonts/TTF/DejaVuSans.ttf',
+    '/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf',
+    '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
+    '/System/Library/Fonts/Supplemental/Arial.ttf'
+];
+
+export async function findTestFontFile(): Promise<{ path: string; name: string }> {
+    for (const candidate of SYSTEM_TEST_FONT_CANDIDATES) {
+        try {
+            await access(candidate);
+            const opened = await openFont(candidate);
+            const collection = opened as FontCollection;
+            const font: Font = collection && Array.isArray(collection.fonts)
+                ? collection.fonts[0]
+                : (opened as Font);
+            return {
+                path: candidate,
+                name: font.familyName || font.fullName || 'DejaVu Sans'
+            };
+        } catch {
+            // Try next candidate
+        }
+    }
+    throw new Error(`No system TTF test font found. Checked: ${SYSTEM_TEST_FONT_CANDIDATES.join(', ')}`);
 }

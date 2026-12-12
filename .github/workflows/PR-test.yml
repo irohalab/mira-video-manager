@@ -1,14 +1,15 @@
 name: Unit Test for PR
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [ master ]
-    types: [labeled]
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    if: contains(github.event.pull_request.labels.*.name, 'Ready To Test')
     strategy:
       matrix:
         node-version: [24.x]
@@ -20,11 +21,11 @@ jobs:
         uses: actions/setup-node@v3
         with:
           node-version: ${{ matrix.node-version }}
-      - name: Add FFmpeg
-        uses: FedericoCarboni/setup-ffmpeg@v1
-      - name: Install dependencies
-        run: yarn install
-      - name: Run Unit test
+      - name: Install FFmpeg
         run: |
-          export AMQP_URL=${{ secrets.AMQP_URL }}
-          npm test
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
+      - name: Install dependencies
+        run: npm ci
+      - name: Run Unit test
+        run: npm test

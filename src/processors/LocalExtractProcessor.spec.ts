@@ -24,7 +24,7 @@ import { basename, extname, join } from 'path';
 import { tmpdir } from 'os';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { bindInjectablesForProcessorTest, prepareJobMessage, projectRoot } from '../test-helpers/helpers';
+import { bindInjectablesForProcessorTest, findTestFontFile, prepareJobMessage, projectRoot } from '../test-helpers/helpers';
 import { TYPES_VM } from '../TYPES';
 import { ExtractorFactory, ExtractorInitiator } from './ExtractorFactory';
 import { Extractor } from './extractors/Extractor';
@@ -54,8 +54,9 @@ test.before(async () => {
     await writeFile(captions, '1\n00:00:00,000 --> 00:00:01,000\nEnglish captions\n');
     await promisify(execFile)('ffmpeg', [
         '-v', 'error', '-i', join(projectRoot, 'tests/test-video-with-sub.mkv'),
-        '-i', join(projectRoot, 'tests/test-video-2.mkv'), '-i', captions,
-        '-map', '0:v', '-map', '0:a', '-map', '1:a', '-map', '0:s', '-map', '2:s', '-c', 'copy',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1', '-i', captions,
+        '-map', '0:v', '-map', '0:a', '-map', '1:a', '-map', '0:s', '-map', '2:s',
+        '-c', 'copy', '-c:a:1', 'aac',
         '-metadata:s:a:0', 'language=fra', '-disposition:a:0', '0',
         '-metadata:s:a:1', 'language=eng', '-disposition:a:1', 'default',
         '-metadata:s:s:0', 'language=fra', '-metadata:s:s:1', 'language=eng',
@@ -197,7 +198,7 @@ test('SubtitleExtractor supports exact numeric stream index selection and WebVTT
 
 test('FontAttachmentExtractor extracts muxed MKV font attachments into a job-local fonts directory', async t => {
     const mkvWithFont = join(tempDir, 'font-attached.mkv');
-    const fontPath = join(projectRoot, 'fonts/華康蚪風體.TTF');
+    const { path: fontPath } = await findTestFontFile();
     await promisify(execFile)('ffmpeg', [
         '-v', 'error',
         '-f', 'lavfi', '-i', 'color=black:s=160x90:r=5:d=1',
