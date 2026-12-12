@@ -1,14 +1,15 @@
 name: Unit Test for PR
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [ master ]
-    types: [labeled]
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    if: contains(github.event.pull_request.labels.*.name, 'Ready To Test')
     strategy:
       matrix:
         node-version: [24.x]
@@ -25,8 +26,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Install dependencies
-        run: yarn install
+        run: npm ci
       - name: Run Unit test
-        run: |
-          export AMQP_URL=${{ secrets.AMQP_URL }}
-          npm test
+        run: npm test
