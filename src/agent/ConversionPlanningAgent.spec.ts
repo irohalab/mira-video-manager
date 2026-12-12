@@ -17,7 +17,7 @@
 import test from 'ava';
 import 'reflect-metadata';
 import { execFile } from 'child_process';
-import { mkdtemp, rm, writeFile } from 'fs/promises';
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'fs/promises';
 import { Container } from 'inversify';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -32,7 +32,7 @@ import { Extractor } from '../processors/extractors/Extractor';
 import { BaseProfile } from '../processors/profiles/BaseProfile';
 import { ProfileFactory, ProfileFactoryInitiator } from '../processors/profiles/ProfileFactory';
 import { FakeConfigManager } from '../test-helpers/FakeConfigManager';
-import { projectRoot } from '../test-helpers/helpers';
+import { findTestFontFile } from '../test-helpers/helpers';
 import { TYPES_VM } from '../TYPES';
 import { ConfigManager } from '../utils/ConfigManager';
 import { AgentPlanningError } from './AgentPlanningError';
@@ -45,12 +45,19 @@ import { compilePlanToActionMap, PlannedNode } from './PlanGraphCompiler';
 const exec = promisify(execFile);
 
 let tempDir: string;
+let tempFontsDir: string;
+let testFontName: string;
 let mkvWithChineseSub: string;
 let playableMp4: string;
 let mp4WithMovTextSub: string;
 
 test.before(async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'mira-agent-spec-'));
+    tempFontsDir = join(tempDir, 'fonts');
+    await mkdir(tempFontsDir, { recursive: true });
+    const testFont = await findTestFontFile();
+    testFontName = testFont.name;
+    await copyFile(testFont.path, join(tempFontsDir, 'TestFont.ttf'));
     mkvWithChineseSub = join(tempDir, 'episode01.mkv');
     playableMp4 = join(tempDir, 'already-playable.mp4');
     mp4WithMovTextSub = join(tempDir, 'softsub-chs.mp4');
@@ -549,7 +556,7 @@ function createAgentWithScriptedLlm(
     const container = new Container();
     const cfg = new FakeConfigManager();
     cfg.profilePath = tempDir;
-    cfg.fontsDir = () => join(projectRoot, 'fonts');
+    cfg.fontsDir = () => tempFontsDir;
     container.bind<ConfigManager>(TYPES.ConfigManager).toConstantValue(cfg);
     container.bind<ExtractorInitiator>(TYPES_VM.ExtractorFactory).toFactory<Extractor>(ExtractorFactory);
     container.bind<ProfileFactoryInitiator>(TYPES_VM.ProfileFactory).toFactory<BaseProfile>(ProfileFactory);
@@ -675,8 +682,7 @@ test('ConversionPlanningAgent inspects media, samples ambiguous ASS tracks to pr
 
     t.true(inspectOutput.videoFile.probeOk);
     t.is(inspectOutput.videoFile.subtitleStreamCount, 2);
-    t.true(fontsOutput.fonts.includes('DFTouW4-B5'));
-    t.true(fontsOutput.fonts.includes('華康蚪風體'));
+    t.true(fontsOutput.fonts.includes(testFontName));
     t.true(sampleChtOutput.sampleCues.some((c: string) => c.includes('繁體中文')));
     t.true(sampleChtOutput.scriptStats.traditionalHintChars > sampleChtOutput.scriptStats.simplifiedHintChars);
     t.is(sampleChsOutput.detectedFormat, 'ass');

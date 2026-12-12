@@ -29,6 +29,7 @@ import { ActionType } from '../domains/ActionType';
 import { checkMp4Streamable, getStreamsWithFfprobe, isPlayableContainer } from '../utils/VideoProber';
 import {
     bindInjectablesForProcessorTest,
+    findTestFontFile,
     prepareJobMessage,
     projectRoot
 } from '../test-helpers/helpers';
@@ -544,7 +545,7 @@ test('FontAttachmentExtractor + LocalConvertProcessor burns ASS with muxed MKV f
     const assPath = join(tempDir, 'styled-cht.ass');
     const coverPath = join(tempDir, 'cover.jpg');
     const mkvWithMuxedFont = join(tempDir, 'muxed-font-ep01.mkv');
-    const bundledFontPath = join(projectRoot, 'fonts/華康蚪風體.TTF');
+    const { path: bundledFontPath, name: bundledFontName } = await findTestFontFile();
 
     await writeFile(
         assPath,
@@ -556,11 +557,11 @@ test('FontAttachmentExtractor + LocalConvertProcessor burns ASS with muxed MKV f
             '',
             '[V4+ Styles]',
             'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-            'Style: Default,華康蚪風體,42,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1',
+            `Style: Default,${bundledFontName},42,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1`,
             '',
             '[Events]',
             'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
-            'Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,中文測試字幕'
+            'Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Test Subtitle'
         ].join('\n'),
         'utf8'
     );
@@ -636,9 +637,9 @@ test('FontAttachmentExtractor + LocalConvertProcessor burns ASS with muxed MKV f
     const forceAction = new ConvertAction();
     forceAction.videoFilePath = localVideo;
     forceAction.subtitlePath = sVx.outputPath;
-    forceAction.forceFontName = 'DFTouW4-B5';
+    forceAction.forceFontName = bundledFontName;
     const forceArgs = await new VideoOnlyProfile(forceAction, '').getCommandArgs();
-    t.true(forceArgs.includes(`subtitles='${sVx.outputPath}':force_style='Fontname=DFTouW4-B5'`));
+    t.true(forceArgs.includes(`subtitles='${sVx.outputPath}':force_style='Fontname=${bundledFontName}'`));
 
     // Verify cleanUpFiles cleanly removes the job folder including the nested fonts directory
     await fileManager.cleanUpFiles(job.id);
