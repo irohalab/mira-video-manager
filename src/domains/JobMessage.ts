@@ -24,6 +24,8 @@ export class JobMessage implements MQMessage {
     public id: string;
     public jobId: string;
     public bangumiId: string;
+    public itemId?: string;
+    public subItemId?: string;
     public videoId: string;
     public actions: ActionMap | null;
     public useAgent?: boolean = false;

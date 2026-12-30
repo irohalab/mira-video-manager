@@ -1,5 +1,5 @@
 /*
- * Copyright 2022 IROHA LAB
+ * Copyright 2026 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -23,7 +23,9 @@ import { Socket } from 'socket.io';
 import { verifySession } from '../SocketSessionUtils';
 import { join } from 'path';
 import { closeSocketWithError, isFileExists, readToEnd, tailing } from '../log-streaming-helper';
+import { ActionType } from '../../domains/ActionType';
 import { VertexStatus } from '../../domains/VertexStatus';
+import { translatorLogPath } from '../../utils/Logger';
 
 @injectable()
 @controller('/vertex-log')
@@ -34,9 +36,9 @@ export class VertexLogController {
 
     @onMessage('log_stream')
     public async message(@connectedSocket() socket: Socket, @payload() msg: any): Promise<void> {
-        const jobId = msg.jobId;
-        const vertexId = msg.vertexId;
-        if (!jobId || !vertexId) {
+        const jobId = msg?.jobId;
+        const vertexId = msg?.vertexId;
+        if (typeof jobId !== 'string' || typeof vertexId !== 'string' || !jobId || !vertexId) {
             closeSocketWithError(socket, 'no job id or vertex id');
             return;
         }
@@ -44,15 +46,26 @@ export class VertexLogController {
             closeSocketWithError(socket, 'no valid session');
             return;
         }
-        const vertexLogPath = join(this._configManager.jobLogPath(), jobId, `vertex-${vertexId}.json`);
-        if (!await isFileExists(vertexLogPath)) {
-            closeSocketWithError(socket, 'log file does not exist');
-        }
+        const chat = msg.translationChat === true;
         const vertex = await this._databaseService.getVertexRepository(true).findOne({ id: vertexId });
-        if (!vertex) {
+        if (!vertex || vertex.jobId !== jobId || (chat && vertex.actionType !== ActionType.TranslateSubtitle)) {
             closeSocketWithError(socket, 'vertex not exists');
+            return;
         }
-        if (vertex.status === VertexStatus.Pending || vertex.status === VertexStatus.Running) {
+        const vertexLogPath = chat
+            ? translatorLogPath(this._configManager.jobLogPath(), vertex.jobId, vertex.id)
+            : join(this._configManager.jobLogPath(), vertex.jobId, `vertex-${vertex.id}.json`);
+        const running = vertex.status === VertexStatus.Pending || vertex.status === VertexStatus.Running;
+        // A pending translation may not have opened its transcript yet. Tailing waits for it.
+        if (!(chat && running) && !await isFileExists(vertexLogPath)) {
+            if (chat) {
+                socket.emit('log:line_end', 'end of the log');
+            } else {
+                closeSocketWithError(socket, 'log file does not exist');
+            }
+            return;
+        }
+        if (running) {
             tailing(vertexLogPath, socket, true);
         } else {
             readToEnd(vertexLogPath, socket);

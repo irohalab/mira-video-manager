@@ -314,7 +314,18 @@ export class OpenAiCompatibleClient implements LlmClient {
         this.applyResponsesSamplingAndReasoning(body, model, request.temperature, request.reasoningEffort ?? cfg.reasoningEffort);
 
         const data = await this.postJson('responses', body, request.signal);
+        if (data?.usage) {
+            request.onUsage?.({
+                promptTokens: data.usage.input_tokens,
+                completionTokens: data.usage.output_tokens,
+                totalTokens: data.usage.total_tokens
+            });
+        }
         const outputItems: any[] = Array.isArray(data?.output) ? data.output : [];
+        if (data?.error || data?.status === 'incomplete' ||
+            outputItems.some(item => Array.isArray(item?.content) && item.content.some(part => part?.type === 'refusal'))) {
+            throw new LlmApiError('Incomplete structured response', undefined, false);
+        }
         const content = extractResponsesText(outputItems, data?.output_text);
         if (!content) {
             throw new LlmApiError('LLM structured response returned empty content', undefined, false, JSON.stringify(data));
@@ -471,8 +482,9 @@ export class OpenAiCompatibleClient implements LlmClient {
     ): Promise<T> {
         const cfg = this._configManager.llmConfig();
         const useDeepSeekJsonObject = isDeepSeekModel(model, cfg.apiBaseUrl);
+        const schemaInstruction = request.schemaInstruction ?? 'Respond ONLY with a valid JSON object matching this JSON Schema:';
         const systemContent = useDeepSeekJsonObject
-            ? `${request.systemPrompt}\n\nRespond ONLY with a valid JSON object matching this JSON Schema:\n${JSON.stringify(request.jsonSchema)}`
+            ? `${request.systemPrompt}\n\n${schemaInstruction}\n${JSON.stringify(request.jsonSchema)}`
             : request.systemPrompt;
 
         const body: Record<string, any> = {
@@ -502,6 +514,17 @@ export class OpenAiCompatibleClient implements LlmClient {
         );
 
         const data = await this.postJson('chat/completions', body, request.signal);
+        if (data?.usage) {
+            request.onUsage?.({
+                promptTokens: data.usage.prompt_tokens,
+                completionTokens: data.usage.completion_tokens,
+                totalTokens: data.usage.total_tokens
+            });
+        }
+        if (data?.error || data?.choices?.[0]?.message?.refusal ||
+            ['length', 'content_filter'].includes(data?.choices?.[0]?.finish_reason)) {
+            throw new LlmApiError('Incomplete structured response', undefined, false);
+        }
         const content = normalizeMessageContent(data?.choices?.[0]?.message?.content);
         if (!content) {
             throw new LlmApiError('LLM structured response returned empty content', undefined, false, JSON.stringify(data));
@@ -657,6 +680,7 @@ export class OpenAiCompatibleClient implements LlmClient {
                 const response = await this.fetchFn(endpoint, {
                     method: 'POST',
                     headers,
+                    redirect: 'error',
                     body: JSON.stringify(body),
                     signal: combinedSignal
                 });

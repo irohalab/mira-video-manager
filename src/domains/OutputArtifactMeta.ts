@@ -14,15 +14,4 @@
  * limitations under the License.
  */
 
-export type OutputArtifactKind = 'video' | 'subtitle';
-export type OutputArtifactOrigin = 'source' | 'ai';
-export type OutputArtifactFormat = 'mp4' | 'vtt' | 'srt' | 'ass' | 'ssa';
-
-export interface OutputArtifactMeta {
-    kind: OutputArtifactKind;
-    language?: string;
-    origin?: OutputArtifactOrigin;
-    format?: OutputArtifactFormat;
-    clientPlayable?: boolean;
-    model?: string;
-}
+export type { OutputArtifactFormat, OutputArtifactKind, OutputArtifactMeta, OutputArtifactOrigin } from '@irohalab/mira-shared';

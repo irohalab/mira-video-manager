@@ -1,5 +1,5 @@
 /*
- * Copyright 2022 IROHA LAB
+ * Copyright 2026 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -38,6 +38,11 @@ export class VideoController implements interfaces.Controller {
     public async downloadOutputVideo(@requestParam('messageId') messageId: string,
                          @requestParam('filename') filename: string,
                          @response() res: ExpressResponse): Promise<void> {
+        if (![messageId, filename].every(segment => segment && !/^[.]|[\\/\x00]/.test(segment)) ||
+            (this._configManager.storageType() === 'S3' && /\.(?:ass|ssa|srt|vtt)$/i.test(filename))) {
+            res.status(404).json({ message: this._message404 });
+            return;
+        }
         const fileLocalPath = join(this._videoTempPath, messageId, filename);
 
         try {

@@ -60,6 +60,7 @@ type AppConfg = {
     jobExpireTime: {Canceled: number, UnrecoverableError: number, Finished: number};
     fontsDir: string;
     albireoRPC: string;
+    BangumiProviderAPIBaseUrl?: string;
     storage_type: 'S3' | 'Filesystem';
     s3_config: S3ClientConfig;
     s3PublicConfig: s3PublicConfig;
@@ -91,6 +92,14 @@ export class ConfigManagerImpl implements ConfigManager {
 
     public s3publicConfig(): s3PublicConfig {
         return this._config.s3PublicConfig;
+    }
+
+    public subtitleArchiveBucket(): string {
+        return process.env.MIRA_SUBTITLE_ARCHIVE_BUCKET;
+    }
+
+    public bangumiProviderApiBaseUrl(): string | undefined {
+        return process.env.MIRA_BANGUMI_PROVIDER_API_BASE_URL || this._config.BangumiProviderAPIBaseUrl;
     }
 
     public amqpServerUrl(): string {
@@ -276,6 +285,7 @@ export class ConfigManagerImpl implements ConfigManager {
 
     public llmConfig(): LlmConfig {
         const raw = this._config.llm || {};
+        const planningModel = process.env.LLM_PLANNING_MODEL || raw.planningModel || 'gpt-6-luna';
         const wireApi = (process.env.LLM_WIRE_API || raw.wireApi || 'auto') as LlmWireApi;
         const reasoningEffortRaw = process.env.LLM_REASONING_EFFORT || raw.reasoningEffort;
         return {
@@ -285,8 +295,11 @@ export class ConfigManagerImpl implements ConfigManager {
                 || process.env.OPENAI_API_KEY
                 || raw.apiKey
                 || '',
-            planningModel: process.env.LLM_PLANNING_MODEL || raw.planningModel || 'gpt-6-luna',
-            translationModel: process.env.LLM_TRANSLATION_MODEL || raw.translationModel || 'gpt-6-luna',
+            planningModel,
+            translationModel: process.env.LLM_TRANSLATION_MODEL || raw.translationModel || planningModel,
+            listenerModel: process.env.LLM_LISTENER_MODEL || raw.listenerModel,
+            listenerApiBaseUrl: process.env.LLM_LISTENER_API_BASE_URL || raw.listenerApiBaseUrl,
+            listenerApiKey: process.env.LLM_LISTENER_API_KEY || raw.listenerApiKey,
             wireApi,
             ...(reasoningEffortRaw ? { reasoningEffort: reasoningEffortRaw as LlmReasoningEffort } : {}),
             planningTimeoutMs: raw.planningTimeoutMs ?? 60000,

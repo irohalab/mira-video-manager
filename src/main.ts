@@ -53,6 +53,9 @@ import { LlmClient } from './agent/LlmClient';
 import { OpenAiCompatibleClient } from './agent/OpenAiCompatibleClient';
 import { ConversionPlanningAgent } from './agent/ConversionPlanningAgent';
 import { ConversionPlanningAgentImpl } from './agent/ConversionPlanningAgentImpl';
+import { TranslateSubtitleProcessor } from './processors/TranslateSubtitleProcessor';
+import { AudioComparisonClient, OpenAiAudioComparisonClient } from './agent/translation/AudioComparison';
+import { TranslationContext } from './agent/translation/TranslationContext';
 
 const JOB_EXECUTOR = 'JOB_EXECUTOR';
 const JOB_SCHEDULER = 'JOB_SCHEDULER';
@@ -86,6 +89,9 @@ if (startAs === JOB_EXECUTOR) {
         // Agent planning bindings
         container.bind<LlmClient>(TYPES_VM.LlmClient).to(OpenAiCompatibleClient).inSingletonScope();
         container.bind<ConversionPlanningAgent>(TYPES_VM.ConversionPlanningAgent).to(ConversionPlanningAgentImpl);
+        container.bind<AudioComparisonClient>(TYPES_VM.AudioComparisonClient).to(OpenAiAudioComparisonClient).inSingletonScope();
+        container.bind(TranslationContext).toSelf().inSingletonScope();
+        container.bind<TranslateSubtitleProcessor>(TYPES_VM.TranslateSubtitleProcessor).to(TranslateSubtitleProcessor);
     }
     // JobMetadataHelper
     container.bind<JobMetadataHelper>(TYPES_VM.JobMetadataHelper).to(JobMetadataHelperImpl);

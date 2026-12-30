@@ -26,6 +26,9 @@ import { RemoteFile, TYPES } from '@irohalab/mira-shared';
 import { ActionType } from '../domains/ActionType';
 import { JobMessage } from '../domains/JobMessage';
 import { ValidateAction } from '../domains/ValidateAction';
+import { TranslateSubtitleAction } from '../domains/TranslateSubtitleAction';
+import { ExtractAction } from '../domains/ExtractAction';
+import { ExtractTarget } from '../domains/ExtractTarget';
 import { Vertex } from '../entity/Vertex';
 import { FileManageService } from '../services/FileManageService';
 import { FakeConfigManager } from '../test-helpers/FakeConfigManager';
@@ -261,6 +264,37 @@ test('falls back to vertex.outputPath when source file was already renamed in an
 
     t.is(secondOutput, firstOutput);
     t.true(await fileManager.checkExists(`${vertex.id}.mp4`, job.id));
+});
+
+test('joined validator resolves only the video action in reverse order and preserves passthrough input', async t => {
+    const container = t.context.container;
+    const processor = container.get(LocalVideoValidateProcessor);
+    const job = Object.assign(new JobMessage(), { id: randomUUID(), jobId: randomUUID() });
+    const video = new Vertex();
+    video.jobId = job.jobId;
+    video.action = Object.assign(new ExtractAction(), { extractTarget: ExtractTarget.KeepContainer });
+    video.actionType = ActionType.Extract;
+    video.outputPath = await container.get(FileManageService).downloadFile(
+        Object.assign(new RemoteFile(), { filename: 'source.mp4', fileLocalPath: playableUnicodeMp4 }), 'test_instance', job.id);
+    const translator = Object.assign(new Vertex(), {
+        jobId: job.jobId, action: new TranslateSubtitleAction(), actionType: ActionType.TranslateSubtitle, outputPath: 'not-video.vtt'
+    });
+    const validator = Object.assign(new Vertex(), {
+        jobId: job.jobId, action: new ValidateAction(), upstreamVertexIds: [translator.id, video.id]
+    });
+    const repo = container.get<any>(TYPES.DatabaseService).getVertexRepository();
+    await repo.save([video, translator]);
+    await t.throwsAsync(() => processor.prepare(job, validator), { message: /inputBindings/ });
+    validator.action.inputBindings = { video: translator.action.id };
+    await t.throwsAsync(() => processor.prepare(job, validator), { message: /inputBindings/ });
+    validator.action.inputBindings = { video: video.action.id };
+    await processor.prepare(job, validator);
+    t.is(validator.action.videoFilePath, video.outputPath);
+    const file = await processor.process(validator);
+    t.not(file, video.outputPath);
+    t.true(await container.get(FileManageService).checkExists('source.mp4', job.id));
+    translator.actionType = ActionType.Convert;
+    await t.throwsAsync(() => processor.prepare(job, validator), { message: /inputBindings/ });
 });
 
 test('validates upstream Convert vertex outputPath in NORMAL_JOB mode and enforces requireStreamable when enabled', async t => {

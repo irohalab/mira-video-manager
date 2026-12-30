@@ -106,6 +106,23 @@ function extractAudio(container: Container, extraData: { propertyName?: string; 
     });
 }
 
+test('Only strict agent selectors disable the legacy single-track fallback for an unmatched index', async t => {
+    for (const ExtractorClass of [AudioExtractor, SubtitleExtractor]) {
+        const vertex = new Vertex();
+        const action = Object.assign(new ExtractAction(), {
+            videoFilePath: join(projectRoot, 'tests/test-video-with-sub.mkv'),
+            extraData: { propertyName: 'index', propertyValueRegex: '^999$' }
+        });
+        vertex.action = action;
+        vertex.outputPath = 'unused';
+        const extractor = new ExtractorClass(vertex, () => undefined);
+        const args = await extractor.extractCMD();
+        t.regex(args[args.indexOf('-map') + 1], /^0:\d+$/);
+        action.extraData.strictIndex = true;
+        await t.throwsAsync(() => extractor.extractCMD(), { message: /Could not find track/ });
+    }
+});
+
 test('AudioExtractor selects audio by a case-insensitive regex on an ffprobe tag', async t => {
     for (const [regex, codec, extension] of [['^FR(A)?$', 'vorbis', '.ogg'], ['^EN(G)?$', 'aac', '.aac']]) {
         const path = await extractAudio(t.context.container, { propertyName: 'tags.language', propertyValueRegex: regex });

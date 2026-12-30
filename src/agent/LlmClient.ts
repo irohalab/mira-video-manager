@@ -78,9 +78,12 @@ export interface LlmGenerateStructuredRequest {
     systemPrompt: string;
     prompt: string;
     jsonSchema: Record<string, unknown>;
+    /** Introduces the schema when a provider requires it in the system prompt. */
+    schemaInstruction?: string;
     temperature?: number;
     reasoningEffort?: LlmReasoningEffort;
     signal?: AbortSignal;
+    onUsage?: (usage: LlmUsage) => void;
 }
 
 export interface LlmClient {

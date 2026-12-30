@@ -44,7 +44,7 @@ sequenceDiagram
     Agent-->>JE: Validated ActionMap
     JE->>JE: Persist job.actionMap & createAllVertices(job)
     JE->>VM: start(job, logPath)
-    VM-->>JE: TERMINAL_VERTEX_FINISHED (Convert -> Validate + Subtitle subgraphs done)
+    VM-->>JE: TERMINAL_VERTEX_FINISHED (Validate after video and any translation)
     JE->>JE: processMetaData() (validated video output)
     JE->>S3: Upload video + source/translated subtitles + thumbnails
     JE->>MQ: Publish VideoManagerMessage
@@ -76,7 +76,7 @@ sequenceDiagram
 
 ### Thin Internal `LlmClient` Port
 
-Conversion planning and subtitle translation only require three LLM primitives: **multi-turn chat**, **tool calling**, and **structured JSON Schema output**. Bind a narrow interface in InversifyJS rather than coupling domain logic to a vendor SDK:
+Conversion planning and text translation use **multi-turn chat**, **tool calling**, and **structured JSON Schema output**. The optional [audio comparison pass](./llm-subtitle-translation-agent.md#5-listening-is-calibration-not-transcription) needs a separate audio-capable interface. Bind a narrow interface in InversifyJS rather than coupling domain logic to a vendor SDK:
 
 ```ts
 export interface LlmClient {
@@ -109,7 +109,7 @@ export interface LlmClient {
 
 Configure model slots and wire protocol in `config.yml`:
 - `llm.planningModel`: Reasoning/tool-use model invoked once per job for ~3–6 tool turns (defaults to `gpt-6-luna`).
-- `llm.translationModel`: Fast, cost-effective model with strong CJK translation quality (defaults to `gpt-6-luna` or `DeepSeek-V4.1-Flash-1017`).
+- `llm.translationModel`: Optional model for text translation. Defaults to the effective planning model unless `LLM_TRANSLATION_MODEL` or this setting overrides it.
 - `llm.wireApi`: `'auto'` (default), `'responses'`, or `'chat_completions'` — automatically routes GPT-5/GPT-6/o-series models (such as `gpt-6-luna` on Microsoft Foundry / Azure OpenAI) to `POST /responses` with stateless encrypted reasoning replay (`include: ['reasoning.encrypted_content']`), and routes DeepSeek (`DeepSeek-V4.1-Flash-1017`, `deepseek-chat`) and other OpenAI-compatible models to `POST /chat/completions` (preserving `reasoning_content` across multi-turn tool calls).
 - `llm.reasoningEffort`: Optional effort level (`'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'`, defaulting to `'low'` on GPT-6/5 Responses API).
 
@@ -138,27 +138,24 @@ Frontend web players, mobile apps (iOS/Android), and TV clients lack native `.as
 - Commercial streaming services standardize on plain timed-text formats (**SubRip `.srt` or WebVTT `.vtt`**), which Web `<track>` elements, HLS/DASH players, iOS AVPlayer, and Android ExoPlayer/Media3 support natively or with trivial parsers and system fonts.
 
 Accordingly:
-- **Source subtitles (embedded in MKV/MP4 or external in `otherFiles`/archives) are always burned into the `.mp4` video stream** on `JobExecutor` (preferred language order by default: **Simplified Chinese > Traditional Chinese**).
+- **Native subtitles selected for playback are burned into the `.mp4` video stream** on `JobExecutor` (preferred language order by default: **Simplified Chinese > Traditional Chinese**). A script used as translation input is archived, not burned in.
 - **External subtitle output (`.srt` or `.vtt`) is reserved exclusively for AI-translated subtitles (`origin: 'ai'`, Phase 2)**—triggered only when no Chinese subtitle is available or when explicitly requested via rule prompt.
 - **No font packs are exported to clients.** Font handling remains strictly internal to `JobExecutor` when burning native `.ass` subtitles into video.
 
-### Topology A: Disconnected Subgraphs (Phase 2 AI-Translated Subtitles Only)
+### Topology A: Parallel branches joining at validation (Phase 2 AI translation)
 
-When AI translation is invoked in Phase 2 (because no Chinese subtitle exists or the rule prompt explicitly requests AI translation), the Agent emits **two independent subgraphs** in the same `ActionMap` so video conversion/validation and AI subtitle translation run concurrently:
+With `allowAiTranslation: true`, use this graph when no target subtitle exists or the rule explicitly requests translation. Conversion and translation run concurrently; **validation waits for both**. Each vertex has at most one downstream vertex. See the [subtitle translation design](./llm-subtitle-translation-agent.md#2-parallel-branches-one-final-validator) for the full graph and bindings.
 
 ```text
-Subgraph 1 (Video — Convert + Post-Validate, or Standalone Validate if already playable):
-  [V1: Extract (VideoFile, KeepContainer)] ──► [V2: Convert] ──► [V3: Validate] ──► video output (.mp4)
-  (or simply: [V1: Validate] ──► video output (.mp4) when source is already playable MP4 with 0 subtitle streams)
-
-Subgraph 2 (AI-Translated External Subtitles — Phase 2):
-  [S1: Extract (Subtitle -> ja.ass / ja.srt)] ──► [S2: TranslateSubtitle (ja.* -> zh-Hans.vtt / .srt)]
-        └──► archived artifact (source)                 └──► client subtitle artifact (ai, .vtt/.srt only)
+V1 Extract(KeepContainer) -> V2 Convert ---------------- video ---> V3 Validate
+                                                                       ^
+S1 Extract(English text) -------- subtitle ----+                        |
+A1 Extract(AudioStream) --------- audio -------+-> S2 TranslateSubtitle -+ wait only
 ```
 
-- If the source MKV already contains playable 8-bit `yuv420p` H.264 + AAC, `V2` uses `container_only` (`-c:v copy -c:a copy`) and finishes in seconds before `[V3: Validate]` verifies playability and streamability on the full output.
-- If the source file is already a playable, streamable MP4 with `subtitleStreamCount === 0`, Subgraph 1 collapses to a single `[V1: Validate]` vertex inside the `NORMAL_JOB`.
-- [VertexManagerImpl](../../src/JobManager/VertexManagerImpl.ts) runs `S1 -> S2` (I/O + LLM network bound) in parallel with Subgraph 1.
+- `A1` is a dedicated root reading the downloaded video, not a second consumer of `V1`. Include it only when a listener is configured. Listening happens inside `S2` using 1-2 minute audio windows, not a full transcript.
+- For an MKV with playable H.264 and AAC, use `container_only` to remux. For a playable, streamable MP4 with no embedded subtitles and an external script, omit `V2` and bind `V1` directly to `V3` as video. Both paths wait for `S2`.
+- [VertexManagerImpl](../../src/JobManager/VertexManagerImpl.ts) already waits for every parent. `V3` reads only the video input. It is the only terminal vertex; the two subtitle outputs are explicit artifacts.
 
 ### Topology B: Fan-In Hardsub DAG (Default for All Source Subtitles)
 
@@ -179,11 +176,9 @@ Embedded Bitmap Subtitle Hardsub (ImageSubtitleProfile):
 
 > **Note on MKV Font Attachments**: Font attachments are strictly a **server-side burn-in concern** in Topology B. Extracting `.ass` out of an MKV detaches it from fonts muxed inside the MKV's `attachments` streams, so `JobExecutor` can extract attached `.ttf`/`.otf` files into a job-local temp directory passed to `ffmpeg`'s `fontsdir` during `Convert` (and deleted afterwards by [JobCleaner](../../src/JobManager/JobCleaner.ts)). Fonts are never uploaded as job outputs.
 
-### Preserving Non-Terminal Source Subtitles (`outputArtifact`)
+### Preserving non-terminal subtitles (`outputArtifact`)
 
-Relying solely on [VertexRepository.getOutputVertices](../../src/repository/VertexRepository.ts) (`downstreamVertexIds.length === 0`) to decide which files survive job completion has a flaw in Topology A: `S1` (`ja.ass` / `ja.srt`) has `downstreamVertexIds = [S2]`, so `S1` is **not** a terminal vertex. Once [JobCleaner](../../src/JobManager/JobCleaner.ts) deletes the job temp folder and Download Manager cleans up the original torrent, the untranslated source script would be lost.
-
-To preserve `S1` for future re-translation with improved models while clearly distinguishing client-playable tracks from archived source scripts, add an optional `outputArtifact` metadata field on [Action](../../src/domains/Action.ts):
+In Topology A, `S1` feeds `S2`, and `S2` must finish before `V3`. Mark both subtitle actions with [Action.outputArtifact](../../src/domains/Action.ts) so [VertexRepository.getOutputVertices](../../src/repository/VertexRepository.ts) includes them before [JobCleaner](../../src/JobManager/JobCleaner.ts) removes the working files. Never export the listener's audio extraction.
 
 ```ts
 export interface OutputArtifactMeta {
@@ -196,7 +191,7 @@ export interface OutputArtifactMeta {
 }
 ```
 
-- When `origin === 'ai'`, `format` **must** be `'vtt' | 'srt'` and `clientPlayable` is `true` (external client subtitles are emitted exclusively for AI-translated outputs).
+- `S2` has `origin: 'ai'`, `format` **must** be `'vtt' | 'srt'` and `clientPlayable` is `true` (external client subtitles are emitted exclusively for AI-translated outputs).
 - When `origin === 'source'`, `S1` is archived (`clientPlayable: false`) purely as a reusable input for future re-translation jobs in Topology A.
 - Any vertex with **either** `action.outputArtifact != null` **or** `downstreamVertexIds.length === 0` is persisted as a job output, while [JobMetadataHelperImpl.processMetaData](../../src/JobManager/JobMetadataHelperImpl.ts) continues selecting the single exported video container vertex for thumbnail and keyframe tile generation.
 
@@ -210,7 +205,7 @@ Instead, the LLM outputs a **unidirectional node list** with explicit input role
 export interface PlannedNode {
     id: string;
     type: 'extract' | 'convert' | 'validate' | 'translate_subtitle';
-    inputs?: { role: 'video' | 'audio' | 'subtitle' | 'fonts'; fromNodeId: string }[];
+    inputs?: { role: 'video' | 'audio' | 'subtitle' | 'fonts' | 'referenceSubtitle'; fromNodeId: string }[];
     outputArtifact?: OutputArtifactMeta;
     params?: ExtractParams | ConvertParams | ValidateParams | TranslateSubtitleParams;
 }
@@ -219,7 +214,7 @@ export interface PlannedNode {
 A deterministic **Graph Compiler** in TypeScript validates and compiles `PlannedNode[]` into `ActionMap`:
 1. Verifies node IDs exist, graph is a valid DAG (no cycles), and all referenced `fromNodeId`s match expected media types.
 2. **Enforces post-validation on AI-planned video outputs**: If the video branch ends at a `convert` node without a downstream `validate` node, the compiler automatically appends a terminal [ValidateAction](../../src/domains/ValidateAction.ts) (`ActionType.Validate`) downstream of `convert` (moving the `kind: 'video'` `outputArtifact` onto the terminal `ValidateAction`). Even though static manual rules do not expose a UI symbol for `Validate`, every AI-planned `NORMAL_JOB` gets a post-conversion [LocalVideoValidateProcessor](../../src/processors/LocalVideoValidateProcessor.ts) gate on the full output file.
-3. Populates both `upstreamActionIds` and `downstreamIds` symmetrically on every [Action](../../src/domains/Action.ts).
+3. In Topology A, adds the wait-only `TranslateSubtitle -> Validate` edge itself, leaving `inputBindings.video` as the validator's only media input. Check the final graph for cycles and multiple children, and populate `upstreamActionIds` and `downstreamIds` symmetrically on every [Action](../../src/domains/Action.ts).
 4. Avoids multi-generation `Convert -> Convert` video re-encoding chains unless explicitly justified.
 5. Enforces **exactly 1 video output** (`kind: 'video'`) and **$0..N$ subtitle outputs** (`kind: 'subtitle'`), rejecting any `translate_subtitle` node whose target format is not `'vtt' | 'srt'` or any client-playable subtitle artifact using `.ass` / `.ssa`, and assigning collision-free output filenames prefixed with job/vertex IDs (e.g., `${vertexId}.${lang}.${ext}`).
 
@@ -272,24 +267,15 @@ On top of those built-in profiles, conversion capability is organized into two t
 
 `ActionType.Validate = 'validate'` ([ActionType.ts](../../src/domains/ActionType.ts)), [ValidateAction](../../src/domains/ValidateAction.ts), `TYPES_VM.LocalValidateProcessor` ([TYPES.ts](../../src/TYPES.ts)), [ProcessorFactory](../../src/processors/ProcessorFactory.ts), and the PostgreSQL `vertex_actionType_check` constraint already exist—even though static rule authoring has no UI node symbol for `Validate` because it was originally used only for unmatched `META_JOB` validation.
 
-To use [LocalVideoValidateProcessor](../../src/processors/LocalVideoValidateProcessor.ts) inside Agent-planned `NORMAL_JOB` graphs (both as a **post-conversion validator** downstream of `ConvertAction` and as a **passthrough validator** when the source video is already playable MP4), two small changes are needed:
+[LocalVideoValidateProcessor](../../src/processors/LocalVideoValidateProcessor.ts) is bound for normal and metadata executors in [main.ts](../../src/main.ts). Preserve existing root validation (`jobMessage.videoFile`, then rename) and single-parent post-conversion validation (link/copy the validated output to preserve the upstream file for resume).
 
-1. **Bind `TYPES_VM.LocalValidateProcessor` in normal `JOB_EXECUTOR` mode ([main.ts](../../src/main.ts))**:
-   Currently `LocalVideoValidateProcessor` is bound only inside `if (execMode === EXEC_MODE_META)` in [main.ts](../../src/main.ts), which would throw a missing-binding error if a `NORMAL_JOB` executes `ActionType.Validate`. Bind `TYPES_VM.LocalValidateProcessor` for all `JOB_EXECUTOR` modes.
-2. **Support upstream vertex outputs in [LocalVideoValidateProcessor.prepare](../../src/processors/LocalVideoValidateProcessor.ts)**:
-   Currently `prepare()` always sets `action.videoFilePath = this._fileManager.getLocalPath(jobMessage.videoFile.filename, jobMessage.id)` (assuming a root `META_JOB` vertex with no upstream). Update `prepare()` to inspect `vertex.upstreamVertexIds`:
-   - **Post-validate mode (`vertex.upstreamVertexIds.length === 1`)**: Fetch `upstreamVertex` from `VertexRepository.getVertexMap(jobMessage.jobId)` (matching `LocalConvertProcessor.prepare`), set `action.videoFilePath = upstreamVertex.outputPath`, and validate the produced MP4 (including an optional `requireStreamable?: boolean` check on `ValidateAction` so missing `+faststart` fails AI-planned conversions rather than only logging a warning). Because `Validate` is the terminal video vertex, its `vertex.outputPath` becomes the validated `.mp4` consumed by `processMetaData` and uploaded to S3.
-   - **Root passthrough mode (`vertex.upstreamVertexIds.length === 0`)**: Preserve the existing behavior validating `jobMessage.videoFile` and renaming it to `${vertex.id}.mp4`.
+For Phase 2 translation, extend [PlanGraphCompiler](../../src/agent/PlanGraphCompiler.ts), the dry-run and the processor to distinguish **multiple scheduling dependencies** from **exactly one video input**. Resolve `inputBindings.video` by upstream action ID, never by position. Accept `Convert` or, for eligible passthrough, `Extract(KeepContainer)` as the video producer. Only `TranslateSubtitle` may be a wait-only parent. Reject a missing or ambiguous video binding. Use the upstream link/copy path, not a concurrent root rename.
 
-### 6.5 `TranslateSubtitleProcessor` (`ActionType.TranslateSubtitle`) — Phase 2 (Deferred)
+### 6.5 `TranslateSubtitleProcessor` (`ActionType.TranslateSubtitle`) — Phase 2 (Opt-in)
 
-`TranslateSubtitleProcessor` is **decoupled from Phase 1** (core Agent planning) and should be **deferred to Phase 2** after the Planning Agent, `useAgent` rules, and multi-output plumbing are validated in production. In Phase 1, if a rule requires a target subtitle language that does not exist in the media/torrent and translation is disabled or not yet implemented, the Agent deterministically fails the job with `UNSATISFIABLE_REQUIREMENT` rather than guessing.
+The [context-aware subtitle translation agent design](./llm-subtitle-translation-agent.md) defines this phase. Translation requires `allowAiTranslation: true` on an Agent rule; missing required subtitle streams that cannot be translated still fail with `MISSING_REQUIRED_STREAM`.
 
-When enabled in Phase 2, add `TranslateSubtitle = 'translate_subtitle'` to [ActionType](../../src/domains/ActionType.ts) and bind `TranslateSubtitleProcessor` in [ProcessorFactory](../../src/processors/ProcessorFactory.ts):
-
-1. **Input parsing & ASS sanitization**: Accepts upstream `.ass`, `.ssa`, `.srt`, or `.vtt` files (decoding UTF-8/UTF-16/legacy encodings cleanly), strips `.ass`/`.ssa` inline override tags (`{\pos(...)}`, `{\fad(...)}`, font/color overrides), skips pure vector-drawing events (`{\p1}...{\p0}`), and extracts clean timed text cues.
-2. **Batched LLM translation**: Translates cues in sliding-window batches (e.g., 25–40 cues per batch with surrounding context lines and an optional bangumi glossary/character name table) via `LlmClient.generateStructured` so cue IDs and timestamps stay aligned 1:1.
-3. **Strict `.srt` / `.vtt` output**: Emits **only UTF-8 `.srt` or `.vtt`** (defaulting to `.vtt` or `.srt` per configuration; never `.ass`), normalizing line breaks (`\N` $\rightarrow$ newline) and cue timestamps for cross-platform Web/mobile player compatibility, and honors `AbortController` on `cancel()`.
+One executor vertex reads the episode, builds a Bangumi guide, checks every dialogue scene when an audio model is configured, translates by scene, and reviews the assembled script. The source controls cue timing. Only the validated AI translation is a client-playable UTF-8 `.srt` or `.vtt`; the untranslated extraction is archived separately.
 
 ---
 
@@ -310,7 +296,7 @@ When enabled in Phase 2, add `TranslateSubtitle = 'translate_subtitle'` to [Acti
 2. **Cheapest Lossless Video Path First (+ Mandatory Post-Validate)**: Prefer `container_only` remux $\rightarrow$ `sound_only` $\rightarrow$ `video_only` $\rightarrow$ `default` / `image_subtitle` $\rightarrow$ `StructuredProfile` $\rightarrow$ `CustomFfmpegProfile` only when built-in and structured profiles cannot express the required filtergraph. Every `Convert` video path terminates in a downstream `ValidateAction` (`Convert -> Validate`) so full-file output compatibility is verified before completion.
 3. **Default Subtitle Policy**:
    - **No AI translation unless needed or requested**: AI translation is never mandated when Chinese subtitles are already present, unless explicitly requested via `agentConfig.requirement`.
-   - **External subtitles are exclusively for AI translation**: Source subtitles are **always burned into the `.mp4` video**—never exported as external `.srt` / `.vtt` files.
+   - **External client subtitles are exclusively for AI translation**: Burn native playback subtitles into the MP4. Never expose archived translation inputs to clients.
    - **Simplified Chinese > Traditional Chinese priority**: Unless `agentConfig` specifies another language/variant, select Simplified Chinese (`chs`, `sc`, `zh-Hans`, `简体`) first and Traditional Chinese (`cht`, `tc`, `zh-Hant`, `繁體`) second, calling `sample_subtitle` when `tags.language` / `tags.title` are ambiguous.
    - **Text subtitle available (`.ass`, `.ssa`, `.srt`, `.vtt`, or MP4 `mov_text`)**: Extract (`Subtitle` or `File` extractor; `mov_text` extracts as `.srt`) and burn into video via `Convert` (`video_only` / `default` / `structured`), attaching `FontAttachment` (`fonts` role) when burning `.ass`/`.ssa` from an MKV with muxed fonts.
    - **Embedded bitmap subtitle (PGS/VobSub/DVB) available**: Burn directly into video using [ImageSubtitleProfile](../../src/processors/profiles/ImageSubtitleProfile.ts) (`profile: 'image_subtitle'`)—no subtitle extraction node needed.
@@ -325,12 +311,13 @@ The Agent must **never** silently drop required tracks or loop indefinitely when
 1. **Explicit `abort_planning({ code, reason, evidence })` Tool (Agent-Initiated Give-Up)**:
    The Agent calls `abort_planning` immediately on the first turn it proves the input cannot be converted as requested:
    - `CORRUPT_OR_UNPROBABLE_MEDIA`: `ffprobe` fails, duration is zero, or no decodable video stream exists.
-   - `MISSING_REQUIRED_STREAM`: No audio stream when audio is required, or `agentConfig` requires a specific language/track (e.g., Chinese subtitles or Japanese audio) that does not exist in `videoFile` or `otherFiles` (and cannot be AI-translated, e.g., raw video with zero subtitles, or foreign-only PGS bitmap subtitles without OCR).
+   - `MISSING_REQUIRED_STREAM`: No audio stream in the input video (audio is required regardless of listener configuration), or `agentConfig` requires a specific language/track (e.g., Chinese subtitles or Japanese audio) that does not exist in `videoFile` or `otherFiles` and cannot be supplied by an allowed translation.
    - `EPISODE_MISMATCH_IN_ARCHIVE`: Multi-episode subtitle archive (`otherFiles`) has no file matching `fileMapping.episodeNo`.
    - `UNSUPPORTED_MEDIA_CAPABILITY`: Media requires a codec/filter unavailable in the production `Dockerfile` `ffmpeg` build (e.g., encrypted DRM streams or proprietary codecs) that fails dry-run verification.
 
 2. **Hard Harness Guardrails (System-Enforced Give-Up)**:
    Even if the LLM does not call `abort_planning`, the TypeScript runner aborts planning and marks the job `UnrecoverableError` when:
+   - **Translation configuration error** (`TRANSLATION_CONFIG_ERROR`): A selected translation lacks a valid model, has incomplete listener settings, or fails the [S3 archive configuration check](../deployment.md#storage-and-playback). Only fixed configuration diagnostics survive translation log redaction.
    - **Dry-run retry cap exceeded**: `compile_and_dry_run_plan` fails **3 consecutive attempts** (e.g., `ffmpeg` non-zero exit or `LocalVideoValidateProcessor` playability check failure on the 5s sample).
    - **Turn / token / wall-clock budget exceeded**: Planning exceeds **6 tool turns** or **60 seconds** total wall-clock time.
    - **LLM API failure**: Upstream LLM provider returns unrecoverable errors (`4xx` auth/schema error, or `429`/`5xx` after bounded exponential backoff). *(Note: transient `429`/`5xx` can optionally requeue with a retry counter before falling back to `UnrecoverableError`.)*
@@ -362,7 +349,7 @@ Delivers full autonomous conversion planning across all existing extractors and 
 4. **Multi-Output S3 Keys & `@irohalab/mira-shared` Message Contract**:
    - Ensure `${vertex.id}`-prefixed S3 keys in [S3Service.upload](../../src/services/S3Service.ts) so external subtitle filenames never collide across jobs, and extend `VideoManagerMessage` / `RemoteFile` in `@irohalab/mira-shared` with artifact metadata (`kind`, `language`, `origin`, `format`, `clientPlayable`).
 
-### Phase 2 — `TranslateSubtitleProcessor` & Escape-Hatch Profiles (Defer)
+### Phase 2 — Opt-in subtitle translation; escape-hatch profiles deferred
 
-- Implement `TranslateSubtitleProcessor` (`ActionType.TranslateSubtitle`) with `.ass`/`.srt` cue parsing, sliding-window context batching, glossary support, and strict UTF-8 `.srt`/`.vtt` output, plus `outputArtifact` retention of non-terminal source subtitles for future re-translation.
+- The [subtitle translation workflow](./llm-subtitle-translation-agent.md) uses `TranslateSubtitleProcessor` (`ActionType.TranslateSubtitle`), joins the branches at `Validate` and retains both non-terminal subtitle artifacts.
 - Optionally add sandboxed `CustomFfmpegProfile` (Tier 2) only if Phase 1 `abort_planning` logs reveal real-world media layouts not covered by the built-in profiles + `StructuredProfile`.

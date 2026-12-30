@@ -41,3 +41,10 @@
 - For rule behavior, use [docs/rule-guide.md](docs/rule-guide.md). For processor
   profiles, use
   [src/processors/profiles/README.md](src/processors/profiles/README.md).
+  
+## Code Style and Architecture
+- Although this repository has controller, service, repository, but it's not a typical SpringMVC controller-service-repository design pattern. The due to language flexibility, we don't need a service layer just for test convenient.
+- For REST API, prefer logic in controller and repository, pure function is consider necessary only when reusable or for the convenience of test.
+- Services tends to be either depends on some DI or long-running instance.
+- Repositories still has all database related logic.
+- If a function is written along with a class, prefer write the function below the class.

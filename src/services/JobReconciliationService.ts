@@ -30,11 +30,11 @@ import { DatabaseService } from './DatabaseService';
 import { ConfigManager } from '../utils/ConfigManager';
 import { Job } from '../entity/Job';
 import { Vertex } from '../entity/Vertex';
-import { OutputArtifactMeta } from '../domains/OutputArtifactMeta';
 import { JobType } from '../domains/JobType';
 import { getStdLogger } from '../utils/Logger';
 import { VIDEO_COMPLETE_KEY } from '../TYPES';
-import { S3Service } from './S3Service';
+import { S3Service, S3UploadFileType } from './S3Service';
+import { uploadType } from './OutputFiles';
 
 const logger = getStdLogger();
 
@@ -91,13 +91,12 @@ export class JobReconciliationService {
                 }
                 seenVideoIds.add(videoId);
                 const outputVertices = await vertexRepo.getOutputVertices(job.id);
-                const validVertices = outputVertices.filter(vx => !!vx.outputPath);
-                if (validVertices.length === 0 || !job.metadata) {
+                if (outputVertices.length === 0 || !job.metadata) {
                     logger.warn(`Skip reconciliation for job ${job.id}: no output files or metadata`);
                     result.skipped++;
                     continue;
                 }
-                const msg = await this.buildVideoManagerMessage(job, validVertices);
+                const msg = await this.buildVideoManagerMessage(job, outputVertices);
                 const routingKey = this._configManager.storageType() === 'S3' ? VIDEO_COMPLETE_KEY : VIDEO_MANAGER_GENERAL;
                 const published = await this._mqService.publish(VIDEO_MANAGER_EXCHANGE, routingKey, msg);
                 if (published) {
@@ -125,15 +124,17 @@ export class JobReconciliationService {
     private async buildVideoManagerMessage(job: Job, outputVertices: Vertex[]): Promise<VideoManagerMessage> {
         const msg = new VideoManagerMessage();
         msg.id = randomUUID();
+        const translated = outputVertices.some(v => v.action?.outputArtifact?.origin === 'ai');
         msg.processedFiles = await Promise.all(outputVertices.map(async (vx) => {
             const preferPrefixedFallback = Boolean(job.jobMessage?.useAgent || vx.action?.outputArtifact);
             const rf = await this.toRemoteFile(
                 vx.outputPath,
-                'video',
+                uploadType(vx),
                 job.jobMessageId,
                 vx.id,
-                preferPrefixedFallback
-            ) as RemoteFile & { artifactMeta?: OutputArtifactMeta };
+                preferPrefixedFallback,
+                translated
+            );
             if (vx.action?.outputArtifact) {
                 rf.artifactMeta = { ...vx.action.outputArtifact };
             }
@@ -155,20 +156,26 @@ export class JobReconciliationService {
 
     private async toRemoteFile(
         localPath: string,
-        fileType: 'image' | 'video',
+        fileType: S3UploadFileType,
         jobMessageId: string,
         keyPrefix?: string,
-        preferPrefixedFallback: boolean = false
+        preferPrefixedFallback: boolean = false,
+        translated: boolean = false
     ): Promise<RemoteFile> {
         const remoteFile = new RemoteFile();
         remoteFile.filename = basename(localPath);
         remoteFile.fileLocalPath = localPath;
         if (this._configManager.storageType() === 'S3') {
-            let bucket = '';
-            if (fileType === 'image') {
-                bucket = this._configManager.s3publicConfig().imageBucket;
-            } else {
-                bucket = this._configManager.s3publicConfig().videoBucket;
+            const buckets = this._configManager.s3publicConfig();
+            const bucket = fileType === 'archive' ? S3Service.archiveBucket(this._configManager)
+                : fileType === 'image' ? buckets.imageBucket : buckets.videoBucket;
+            if (translated || fileType === 'archive') {
+                const key = S3Service.buildObjectKey(localPath, keyPrefix);
+                if (!await this._s3Service?.objectExists(bucket, key)) {
+                    throw new Error('Cannot reconcile a missing translated artifact');
+                }
+                remoteFile.fileUri = `s3://${bucket}/${key}`;
+                return remoteFile;
             }
             const s3Key = this._s3Service
                 ? await this._s3Service.resolveExistingObjectKey(bucket, localPath, keyPrefix, preferPrefixedFallback)

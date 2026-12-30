@@ -119,7 +119,7 @@ test('dispatches NORMAL_JOB with useAgent=true, agentConfig, and actions=null wh
         } as any
     );
 
-    const message = new DownloadMQMessage();
+    const message = Object.assign(new DownloadMQMessage(), { itemId: 'item-1', subItemId: 'episode-1' });
     message.id = 'dl-agent-1';
     message.bangumiId = 'bgm-agent';
     message.downloadManagerId = 'dm-1';
@@ -137,6 +137,8 @@ test('dispatches NORMAL_JOB with useAgent=true, agentConfig, and actions=null wh
     t.deepEqual(savedJobs[0].jobMessage.agentConfig, agentRule.agentConfig);
     t.is(published.length, 1);
     t.is(published[0].key, 'normal_job');
+    t.is(published[0].msg.itemId, 'item-1');
+    t.is(published[0].msg.subItemId, 'episode-1');
 });
 
 test('doCheckJobStatus grants agentExtraJobProcessMinutes grace time to running agent jobs', async t => {

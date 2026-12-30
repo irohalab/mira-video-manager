@@ -16,13 +16,14 @@
 
 import { inject, injectable } from 'inversify';
 import { TYPES } from '@irohalab/mira-shared';
+import { TranslationConfigError } from '../domains/TranslationConfigError';
 import { ConfigManager } from '../utils/ConfigManager';
 import {
     AbortMultipartUploadCommand,
     CompletedPart, CompleteMultipartUploadCommand,
     CreateBucketCommand,
     CreateMultipartUploadCommand, GetObjectCommand,
-    HeadObjectCommand,
+    HeadBucketCommand, HeadObjectCommand,
     ListBucketsCommand,
     PutObjectCommand,
     S3Client, UploadPartCommand
@@ -78,7 +79,7 @@ const MIME_TYPES_BY_EXT: { [ext: string]: string } = {
     '.woff2': 'font/woff2'
 };
 
-export type S3UploadFileType = 'video' | 'image' | 'subtitle';
+export type S3UploadFileType = 'video' | 'image' | 'subtitle' | 'archive';
 
 const logger = getStdLogger();
 
@@ -125,6 +126,18 @@ export class S3Service {
     public static getContentType(filePath: string): string {
         const ext = extname(filePath).toLowerCase();
         return MIME_TYPES_BY_EXT[ext] || 'application/octet-stream';
+    }
+
+    public static archiveBucket(config: ConfigManager): string {
+        const name = config.subtitleArchiveBucket()?.trim();
+        if (!name || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(name) || name.includes('..')) {
+            throw new TranslationConfigError('archiveBucket');
+        }
+        const { videoBucket, imageBucket } = config.s3publicConfig();
+        if ([videoBucket, imageBucket].some(bucket => bucket?.toLowerCase() === name)) {
+            throw new TranslationConfigError('publicBucket');
+        }
+        return name;
     }
 
     public static buildObjectKey(localFilePath: string, keyPrefix?: string): string {
@@ -192,6 +205,22 @@ export class S3Service {
         await this.ensureBucket(imageBucket);
     }
 
+    public async ensureSubtitleArchiveBucket(): Promise<void> {
+        if (this.configManager.storageType() !== 'S3') {
+            return;
+        }
+        const bucket = S3Service.archiveBucket(this.configManager);
+        try {
+            await this.s3Client.send(new HeadBucketCommand({ Bucket: bucket }));
+        } catch (error) {
+            if (error?.$metadata?.httpStatusCode !== 404) {
+                throw error;
+            }
+            logger.info('S3 subtitle archive bucket not found, creating it');
+            await this.createBucket(bucket);
+        }
+    }
+
     public async upload(localFilePath: string, fileType: S3UploadFileType, keyPrefix?: string): Promise<string> {
         if (this.configManager.storageType() !== 'S3') {
             return null;
@@ -199,6 +228,8 @@ export class S3Service {
         let bucketName = null;
         if (fileType === 'video' || fileType === 'subtitle') {
             bucketName = this.configManager.s3publicConfig().videoBucket;
+        } else if (fileType === 'archive') {
+            bucketName = S3Service.archiveBucket(this.configManager);
         } else if (fileType === 'image') {
             bucketName = this.configManager.s3publicConfig().imageBucket;
         } else {
@@ -357,8 +388,19 @@ export class S3Service {
         const result = await this.s3Client.send(new ListBucketsCommand());
         if (!result.Buckets.some(bucket => bucket.Name === bucketName)) {
             logger.info(`${bucketName} not found, creating...`);
-            await this.s3Client.send(new CreateBucketCommand({Bucket: bucketName}));
+            await this.createBucket(bucketName);
             logger.info(`${bucketName} created!`);
+        }
+    }
+
+    private async createBucket(bucketName: string): Promise<void> {
+        try {
+            await this.s3Client.send(new CreateBucketCommand({ Bucket: bucketName }));
+        } catch (error) {
+            // Another instance may have created the bucket after the existence check.
+            if (error?.name !== 'BucketAlreadyOwnedByYou') {
+                throw error;
+            }
         }
     }
 }

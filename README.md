@@ -20,6 +20,9 @@ imports for ESM-only dependencies such as `fast-average-color-node`.
 
 ## Deployment
 
+For Agent rules and AI subtitle translation, see the
+[deployment prerequisites and runtime settings](docs/deployment.md).
+
 Environment variables:
 
 Required:
@@ -27,6 +30,9 @@ Required:
   - For JobExecutor or JobScheduler, valid value `JOB_EXECUTOR` or `JOB_SCHEDULER`;
   - For web server, valid value `JOB_EXECUTOR` or `API_SERVER`;
 - `EXEC_MODE` define the executed mode for JobExecutor  
+- `MIRA_SUBTITLE_ARCHIVE_BUCKET` is required when starting a normal S3
+  executor. It creates the private subtitle bucket if missing. See
+  [storage and permissions](docs/deployment.md#storage-and-playback).
 
 Optional:
 - ORMCONFIG: the ormconfig.json path, default is current project root

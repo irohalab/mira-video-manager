@@ -35,14 +35,10 @@ export class VertexRepository extends BaseEntityRepository<Vertex> {
 
     public async getOutputVertices(jobId: string): Promise<Vertex[]> {
         const vertices = await this.find({ jobId });
-        if (vertices && vertices.length > 0) {
-            return vertices.filter((vertex: Vertex) => {
-                return vertex.downstreamVertexIds.length === 0 || vertex.action?.outputArtifact != null;
-            });
-        } else {
-            return [];
-        }
+        return vertices.filter(vertex => vertex.outputPath &&
+            (vertex.downstreamVertexIds.length === 0 || vertex.action?.outputArtifact != null));
     }
+
     public remove(vertex: Vertex | Vertex[]): EntityManager {
         return this.em.remove(vertex);
     }

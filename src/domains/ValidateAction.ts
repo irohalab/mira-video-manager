@@ -19,6 +19,7 @@ import { ActionType } from './ActionType';
 
 export class ValidateAction extends Action {
     public type = ActionType.Validate;
+    public inputBindings?: { video: string };
     public videoFilePath: string;
     public requireStreamable?: boolean;
 }

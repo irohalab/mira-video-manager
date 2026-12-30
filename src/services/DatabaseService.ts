@@ -1,5 +1,5 @@
 /*
- * Copyright 2022 IROHA LAB
+ * Copyright 2026 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,12 +19,14 @@ import { VideoProcessRuleRepository } from '../repository/VideoProcessRuleReposi
 import { BaseDatabaseService } from '@irohalab/mira-shared';
 import { VertexRepository } from '../repository/VertexRepository';
 import { SessionRepository } from '../repository/SessionRepository';
+import { TranslationGuideRepository } from '../repository/TranslationGuideRepository';
 
 export interface DatabaseService extends BaseDatabaseService {
     getJobRepository(useRequestContext?: boolean): JobRepository;
     getVideoProcessRuleRepository(useRequestContext?: boolean): VideoProcessRuleRepository;
     getVertexRepository(useRequestContext?: boolean): VertexRepository;
     getSessionRepository(useRequestContext?: boolean): SessionRepository;
+    getTranslationGuideRepository(useRequestContext?: boolean): TranslationGuideRepository;
     initSchema(): Promise<void>;
     clearExpiredSession(): void;
 }

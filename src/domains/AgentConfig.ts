@@ -15,6 +15,7 @@
  */
 
 import { AgentConfigValidationError } from './AgentConfigValidationError';
+import { TranslationFormat } from './TranslateSubtitleAction';
 
 export interface AgentConfig {
     /**
@@ -34,10 +35,16 @@ export interface AgentConfig {
      * Preferred audio language tag (e.g. 'ja', 'jpn', 'zh').
      */
     preferredAudioLanguage?: string;
-    /**
-     * Reserved for Phase 2 AI subtitle translation; false by default in Phase 1.
-     */
     allowAiTranslation?: boolean;
+    translationFormat?: TranslationFormat;
+    translationPrompt?: string;
+}
+
+export function translationLanguage(language = 'zh-Hans'): string {
+    if (/^[a-z]{2,3}(?:-[a-z]{4})?(?:-[a-z]{2}|-\d{3})?$/i.test(language)) {
+        return Intl.getCanonicalLocales(language)[0];
+    }
+    throw new AgentConfigValidationError('Expected a subtitle language tag such as zh-Hans, zh-Hant or en');
 }
 
 export function validateAndNormalizeAgentConfig(raw: unknown): AgentConfig {
@@ -98,6 +105,24 @@ export function validateAndNormalizeAgentConfig(raw: unknown): AgentConfig {
             throw new AgentConfigValidationError('agentConfig.allowAiTranslation must be a boolean');
         }
         normalized.allowAiTranslation = input.allowAiTranslation;
+    }
+
+    if (normalized.allowAiTranslation && normalized.targetSubtitleLanguage) {
+        normalized.targetSubtitleLanguage = translationLanguage(normalized.targetSubtitleLanguage);
+    }
+    if (input.translationFormat != null) {
+        if (input.translationFormat !== 'vtt' && input.translationFormat !== 'srt') {
+            throw new AgentConfigValidationError('agentConfig.translationFormat must be vtt or srt');
+        }
+        normalized.translationFormat = input.translationFormat;
+    }
+    if (input.translationPrompt != null) {
+        if (typeof input.translationPrompt !== 'string' || input.translationPrompt.length > 4000) {
+            throw new AgentConfigValidationError('agentConfig.translationPrompt must be a string of at most 4000 characters');
+        }
+        if (input.translationPrompt.trim()) {
+            normalized.translationPrompt = input.translationPrompt.trim();
+        }
     }
 
     return normalized;
