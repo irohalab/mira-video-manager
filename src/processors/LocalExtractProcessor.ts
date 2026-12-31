@@ -88,7 +88,7 @@ export class LocalExtractProcessor implements VideoProcessor {
         }
 
         const extractor = this._extractorFactory(vertex, this.extractorLogger.bind(this));
-        const cmd = await extractor.extractCMD();
+        const cmd = await extractor.extractCMD(this._controller.signal);
         if (this._controller.signal.aborted) {
             extractor.logger = null;
             return vertex.outputPath;

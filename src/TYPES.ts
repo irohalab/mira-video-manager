@@ -21,6 +21,8 @@ export const TYPES_VM = {
     LocalConvertProcessor: Symbol.for('LocalConvertProcessor'),
     LocalExtractProcessor: Symbol.for('LocalExtractProcessor'),
     LocalValidateProcessor: Symbol.for('LocalValidateProcessor'),
+    TranslateSubtitleProcessor: Symbol.for('TranslateSubtitleProcessor'),
+    AudioComparisonClient: Symbol.for('AudioComparisonClient'),
     JobApplication: Symbol.for('JobApplication'),
     ExtractorFactory: Symbol.for('Factory<Extractor>'),
     VertexManager: Symbol.for('VertexManager'),
@@ -52,6 +54,9 @@ export type LlmConfig = {
     apiKey: string;
     planningModel: string;
     translationModel: string;
+    listenerModel?: string;
+    listenerApiBaseUrl?: string;
+    listenerApiKey?: string;
     wireApi?: LlmWireApi;
     reasoningEffort?: LlmReasoningEffort;
     planningTimeoutMs: number;
@@ -62,6 +67,7 @@ export type LlmConfig = {
     agentExtraJobProcessMinutes: number;
 };
 
+export const JOB_EXECUTOR = 'JOB_EXECUTOR';
 export const EXEC_MODE_NORMAL = 'NORMAL_MODE';
 export const EXEC_MODE_META = 'META_MODE';
 

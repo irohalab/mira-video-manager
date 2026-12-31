@@ -1,5 +1,5 @@
 /*
- * Copyright 2023 IROHA LAB
+ * Copyright 2026 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -34,6 +34,8 @@ export function ProcessorFactory(context: interfaces.Context): ProcessorFactoryI
                 return context.container.get<LocalConvertProcessor>(TYPES_VM.LocalConvertProcessor);
             case ActionType.Validate:
                 return context.container.get<LocalVideoValidateProcessor>(TYPES_VM.LocalValidateProcessor);
+            case ActionType.TranslateSubtitle:
+                return context.container.get<VideoProcessor>(TYPES_VM.TranslateSubtitleProcessor);
             case ActionType.Fragment:
                 throw new NotImplementException();
             default:

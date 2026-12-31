@@ -36,7 +36,8 @@ import {
 } from '@irohalab/mira-shared';
 import { ActionType } from '../../domains/ActionType';
 import { ExtractAction } from '../../domains/ExtractAction';
-import { validateAndNormalizeAgentConfig } from '../../domains/AgentConfig';
+import { translationLanguage, validateAndNormalizeAgentConfig } from '../../domains/AgentConfig';
+import { GuideConflict } from '../../domains/GuideConflict';
 import { RuleValidationError } from '../../domains/RuleValidationError';
 import { NotFoundError } from '@mikro-orm/core';
 import { DatabaseService } from '../../services/DatabaseService';
@@ -88,6 +89,30 @@ export class RuleController extends BaseHttpController implements interfaces.Con
             logger.warn(ex);
             return JsonResultFactory(500);
         }
+    }
+
+    @httpGet('/bangumi/:id/translation-guide/:language')
+    public async getGuide(req: Request): Promise<IHttpActionResult> {
+        return this.translationGuide(req, false);
+    }
+
+    @httpPut('/bangumi/:id/translation-guide/:language')
+    public async editGuide(req: Request): Promise<IHttpActionResult> {
+        return this.translationGuide(req, true);
+    }
+
+    @httpPost('/video-file')
+    public async convertExistingVideoFile(@request() req: Request): Promise<IHttpActionResult> {
+        const data = req.body;
+        const convertMessage = Object.assign(new ConvertMessage(), { itemId: data.itemId, subItemId: data.subItemId });
+        convertMessage.bangumiId = data.bangumiId;
+        convertMessage.videoId = data.videoFileId;
+        convertMessage.videoFile = new RemoteFile();
+        convertMessage.videoFile.fileUri = data.fileUrl;
+        convertMessage.videoFile.filename = data.filename;
+        convertMessage.otherFiles = [];
+        await this._mqService.publish(DOWNLOAD_MESSAGE_EXCHANGE, KEY_DOWNLOAD_MESSAGE, convertMessage);
+        return this.json({'message': 'OK', status: 0});
     }
 
     @httpPost('/')
@@ -245,18 +270,23 @@ export class RuleController extends BaseHttpController implements interfaces.Con
         return Promise.resolve(undefined);
     }
 
-    @httpPost('/video-file')
-    public async convertExistingVideoFile(@request() req: Request): Promise<IHttpActionResult> {
-        const data = req.body as any;
-        const convertMessage = new ConvertMessage();
-        convertMessage.bangumiId = data.bangumiId;
-        convertMessage.videoId = data.videoFileId;
-        convertMessage.videoFile = new RemoteFile();
-        convertMessage.videoFile.fileUri = data.fileUrl;
-        convertMessage.videoFile.filename = data.filename;
-        convertMessage.otherFiles = [];
-        await this._mqService.publish(DOWNLOAD_MESSAGE_EXCHANGE, KEY_DOWNLOAD_MESSAGE, convertMessage);
-        return this.json({'message': 'OK', status: 0});
+    private async translationGuide(req: Request, edit: boolean): Promise<IHttpActionResult> {
+        try {
+            const bangumiId = req.params.id;
+            if (!/^[\w-]{1,128}$/.test(bangumiId)) {
+                throw new RuleValidationError('Invalid bangumi ID');
+            }
+            const key = { bangumiId, language: translationLanguage(req.params.language) };
+            const repo = this._databaseService.getTranslationGuideRepository(true);
+            const data = edit ? await repo.edit(key, req.body) : await repo.get(key);
+            return this.json({ status: 0, data });
+        } catch (error) {
+            if (error instanceof RuleValidationError || error instanceof GuideConflict) {
+                return JsonResultFactory(error instanceof GuideConflict ? 409 : 400, { status: 1, message: error.message });
+            }
+            logger.error('Translation guide operation failed');
+            return JsonResultFactory(500);
+        }
     }
 
     private validateAndApplyRuleMode(rule: VideoProcessRule, payload: Partial<VideoProcessRule>): void {
@@ -300,6 +330,9 @@ export class RuleController extends BaseHttpController implements interfaces.Con
             }
             if (action.type === ActionType.Extract && !(action as ExtractAction).extractorId) {
                 throw new RuleValidationError(`Extract action "${actId}" is missing required extractorId`);
+            }
+            if (action.type === ActionType.TranslateSubtitle) {
+                throw new RuleValidationError('Subtitle translation requires an Agent rule');
             }
         }
         rule.actions = payload.actions;

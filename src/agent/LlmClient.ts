@@ -78,12 +78,21 @@ export interface LlmGenerateStructuredRequest {
     systemPrompt: string;
     prompt: string;
     jsonSchema: Record<string, unknown>;
+    /** Introduces the schema when a provider requires it in the system prompt. */
+    schemaInstruction?: string;
     temperature?: number;
     reasoningEffort?: LlmReasoningEffort;
     signal?: AbortSignal;
+    onUsage?: (usage: LlmUsage) => void;
 }
 
 export interface LlmClient {
     chatWithTools(request: LlmChatWithToolsRequest): Promise<LlmTurnResult>;
     generateStructured<T>(request: LlmGenerateStructuredRequest): Promise<T>;
+}
+
+export function stripMarkdownJsonFence(raw: string): string {
+    const trimmed = raw.trim();
+    const match = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+    return match ? match[1].trim() : trimmed;
 }

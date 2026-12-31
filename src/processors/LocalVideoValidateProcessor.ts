@@ -18,6 +18,9 @@ import { VideoProcessor } from './VideoProcessor';
 import { JobMessage } from '../domains/JobMessage';
 import { Vertex } from '../entity/Vertex';
 import { ValidateAction } from '../domains/ValidateAction';
+import { ActionType } from '../domains/ActionType';
+import { ExtractAction } from '../domains/ExtractAction';
+import { ExtractTarget } from '../domains/ExtractTarget';
 import { FileManageService } from '../services/FileManageService';
 import { probeMedia } from '../utils/VideoProber';
 import { MediaContainer } from '../utils/Runtime/MediaContainer';
@@ -56,14 +59,22 @@ export class LocalVideoValidateProcessor implements VideoProcessor {
         this._controller = new AbortController();
         const action = vertex.action as ValidateAction;
         if (vertex.upstreamVertexIds && vertex.upstreamVertexIds.length > 0) {
-            if (vertex.upstreamVertexIds.length > 1) {
-                throw new Error('ValidateAction accepts at most one upstream video vertex');
-            }
             if (!this._databaseService) {
                 throw new Error('DatabaseService is required for upstream vertex validation');
             }
             const verticesMap = await this._databaseService.getVertexRepository().getVertexMap(jobMessage.jobId);
-            const upstreamVertex = verticesMap?.[vertex.upstreamVertexIds[0]];
+            const parents = vertex.upstreamVertexIds.map(id => verticesMap?.[id]);
+            const binding = action.inputBindings?.video;
+            const upstreamVertex = binding ? parents.find(parent => parent?.action?.id === binding) : parents[0];
+            if (parents.length > 1) {
+                const isVideo = upstreamVertex?.actionType === ActionType.Convert ||
+                    (upstreamVertex?.actionType === ActionType.Extract &&
+                    (upstreamVertex.action as ExtractAction).extractTarget === ExtractTarget.KeepContainer);
+                if (!binding || !isVideo || parents.length !== 2 ||
+                    !parents.some(parent => parent?.actionType === ActionType.TranslateSubtitle && parent.outputPath)) {
+                    throw new Error('A validation join requires inputBindings.video and one completed translation');
+                }
+            }
             if (!upstreamVertex || !upstreamVertex.outputPath) {
                 throw new Error('Upstream vertex output path not found for validation');
             }
@@ -111,6 +122,10 @@ export class LocalVideoValidateProcessor implements VideoProcessor {
 
         const reasons: string[] = [];
         const compatibleParts: string[] = [];
+
+        if (vertex.upstreamVertexIds.length > 1 && (mediaContainerInfo.subtitlesCount() || mediaContainerInfo.audioStreamCount() !== 1)) {
+            reasons.push('Translated video must contain one audio track and no embedded subtitles');
+        }
 
         if (containerPlayable && !mediaContainerInfo.isStreamable() && action?.requireStreamable) {
             reasons.push('MP4 moov atom is placed after mdat (not faststart / not streamable)');

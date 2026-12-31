@@ -17,11 +17,12 @@
 import { FileManageService } from '../services/FileManageService';
 import { inject, injectable } from 'inversify';
 import { Sentry, TYPES } from '@irohalab/mira-shared';
+import { rm } from 'fs/promises';
 import { ConfigManager } from '../utils/ConfigManager';
 import { DatabaseService } from '../services/DatabaseService';
 import { Job } from '../entity/Job';
 import { JobRepository } from '../repository/JobRepository';
-import { getStdLogger } from '../utils/Logger';
+import { getStdLogger, translatorLogDirectory } from '../utils/Logger';
 import { clearTimeout } from 'timers';
 import { JobStatus } from '../domains/JobStatus';
 
@@ -101,6 +102,9 @@ export class JobCleaner {
         await this._fileManageService.cleanUpFiles(job.jobMessageId);
         const vertexRepo = this._databaseService.getVertexRepository();
         try {
+            if (job.jobMessage?.agentConfig?.allowAiTranslation) {
+                await rm(translatorLogDirectory(this._configManager.jobLogPath(), job.id), { recursive: true, force: true });
+            }
             await vertexRepo.nativeDelete({jobId: job.id});
             await jobRepo.removeAndFlush(job);
         } catch (ex) {

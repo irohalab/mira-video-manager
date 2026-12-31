@@ -1,5 +1,5 @@
 /*
- * Copyright 2022 IROHA LAB
+ * Copyright 2026 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -26,6 +26,8 @@ import { VertexRepository } from '../repository/VertexRepository';
 import { Vertex } from '../entity/Vertex';
 import { SessionRepository } from '../repository/SessionRepository';
 import { Session } from '../entity/Session';
+import { TranslationGuide } from '../entity/TranslationGuide';
+import { TranslationGuideRepository } from '../repository/TranslationGuideRepository';
 import { getStdLogger } from '../utils/Logger';
 import { clearTimeout } from 'timers';
 
@@ -56,6 +58,10 @@ export class DatabaseServiceImpl extends BasicDatabaseServiceImpl implements Dat
 
     public getSessionRepository(useRequestContext?: boolean): SessionRepository {
         return this._em.fork({useContext: useRequestContext}).getRepository(Session);
+    }
+
+    public getTranslationGuideRepository(useRequestContext = false): TranslationGuideRepository {
+        return this._em.fork({ useContext: useRequestContext }).getRepository(TranslationGuide);
     }
 
     public async initSchema(): Promise<void> {

@@ -35,7 +35,7 @@ import { JobApplication } from './JobApplication';
 import { DatabaseServiceImpl } from './services/DatabaseServiceImpl';
 import { DatabaseService } from './services/DatabaseService';
 import { RabbitMQService, Sentry, SentryImpl, TYPES } from '@irohalab/mira-shared';
-import { EXEC_MODE_META, TYPES_VM } from './TYPES';
+import { EXEC_MODE_META, JOB_EXECUTOR, TYPES_VM } from './TYPES';
 import { JobManager } from './JobManager/JobManager';
 import { VertexManager } from './JobManager/VertexManager';
 import { VertexManagerImpl } from './JobManager/VertexManagerImpl';
@@ -53,8 +53,10 @@ import { LlmClient } from './agent/LlmClient';
 import { OpenAiCompatibleClient } from './agent/OpenAiCompatibleClient';
 import { ConversionPlanningAgent } from './agent/ConversionPlanningAgent';
 import { ConversionPlanningAgentImpl } from './agent/ConversionPlanningAgentImpl';
+import { TranslateSubtitleProcessor } from './processors/TranslateSubtitleProcessor';
+import { AudioComparisonClient, OpenAiAudioComparisonClient } from './agent/translation/AudioComparison';
+import { TranslationContext } from './agent/translation/TranslationContext';
 
-const JOB_EXECUTOR = 'JOB_EXECUTOR';
 const JOB_SCHEDULER = 'JOB_SCHEDULER';
 const startAs = process.env.START_AS;
 const execMode = process.env.EXEC_MODE;
@@ -86,6 +88,9 @@ if (startAs === JOB_EXECUTOR) {
         // Agent planning bindings
         container.bind<LlmClient>(TYPES_VM.LlmClient).to(OpenAiCompatibleClient).inSingletonScope();
         container.bind<ConversionPlanningAgent>(TYPES_VM.ConversionPlanningAgent).to(ConversionPlanningAgentImpl);
+        container.bind<AudioComparisonClient>(TYPES_VM.AudioComparisonClient).to(OpenAiAudioComparisonClient).inSingletonScope();
+        container.bind(TranslationContext).toSelf().inSingletonScope();
+        container.bind<TranslateSubtitleProcessor>(TYPES_VM.TranslateSubtitleProcessor).to(TranslateSubtitleProcessor);
     }
     // JobMetadataHelper
     container.bind<JobMetadataHelper>(TYPES_VM.JobMetadataHelper).to(JobMetadataHelperImpl);

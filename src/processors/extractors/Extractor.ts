@@ -1,5 +1,5 @@
 /*
- * Copyright 2023 IROHA LAB
+ * Copyright 2026 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -22,7 +22,7 @@ export interface Extractor {
      * this can return null, if there is no need to run ffmpeg, in such
      * case we just copy the file to outputPath
      */
-    extractCMD(): Promise<string[]|null>;
+    extractCMD(signal?: AbortSignal): Promise<string[] | null>;
 
     /**
      * the inputPath to process with, could be null

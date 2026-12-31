@@ -1,5 +1,5 @@
 /*
- * Copyright 2023 IROHA LAB
+ * Copyright 2026 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -28,6 +28,9 @@ const logger = getStdLogger();
 export function tailing(logPath: string, socket: Socket, breakAtEndFlag: boolean): void {
     waitForFileCreation(logPath)
         .then(() => {
+            if (socket.disconnected) {
+                return;
+            }
             const tail = new Tail(logPath, {
                 fromBeginning: true,
                 flushAtEOF: true
@@ -65,6 +68,9 @@ export function tailing(logPath: string, socket: Socket, breakAtEndFlag: boolean
         })
         .catch((e) => {
             logger.error(e);
+            if (!socket.disconnected) {
+                closeSocketWithError(socket, 'Unable to open log stream');
+            }
         });
 }
 

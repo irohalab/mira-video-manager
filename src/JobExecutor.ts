@@ -30,10 +30,11 @@ import { mkdir, stat } from 'fs/promises';
 import { JobStatus } from './domains/JobStatus';
 import { Job } from './entity/Job';
 import { Vertex } from './entity/Vertex';
-import { OutputArtifactMeta } from './domains/OutputArtifactMeta';
-import { basename, extname } from "path";
+import { basename } from "path";
 import { JobApplication } from './JobApplication';
-import { SUBTITLE_EXT } from './domains/FilenameExtensionConstants';
+import { ActionType } from './domains/ActionType';
+import { publishTranslationTerms } from './processors/TranslateSubtitleProcessor';
+import { uploadType } from './services/OutputFiles';
 import { FileManageService } from './services/FileManageService';
 import { CMD_CANCEL, CMD_PAUSE, CommandMessage } from './domains/CommandMessage';
 import { JobRepository } from './repository/JobRepository';
@@ -79,6 +80,10 @@ export class JobExecutor implements JobApplication {
     }
 
     public async start(): Promise<void> {
+        if (this.execMode !== EXEC_MODE_META) {
+            await this.s3Service.ensureSubtitleArchiveBucket();
+        }
+
         const tmpDir = this._configManager.videoFileTempDir();
         let statObj = null;
         try {
@@ -276,10 +281,9 @@ export class JobExecutor implements JobApplication {
     private async notifyFinished(job: Job, outputVertices: Vertex[]): Promise<void> {
         const msg = new VideoManagerMessage();
         msg.id = randomUUID();
-        const validVertices = outputVertices.filter((vx) => Boolean(vx.outputPath));
-        msg.processedFiles = validVertices.map((vx) => {
+        msg.processedFiles = outputVertices.map((vx) => {
             const outputPath = vx.outputPath;
-            const remoteFile = new RemoteFile() as RemoteFile & { artifactMeta?: OutputArtifactMeta };
+            const remoteFile = new RemoteFile();
             remoteFile.filename = basename(outputPath);
             remoteFile.fileLocalPath = outputPath;
             remoteFile.fileUri = this._configManager.getFileUrl(remoteFile.filename, job.jobMessageId);
@@ -308,13 +312,12 @@ export class JobExecutor implements JobApplication {
         msg.downloadTaskId = job.jobMessage.downloadTaskId;
         msg.isProcessed = job.jobMessage.jobType === JobType.NORMAL_JOB;
 
-        if (this._configManager.storageType() === 'S3') {
+        const useS3 = this._configManager.storageType() === 'S3';
+        if (useS3) {
             for (let i = 0; i < msg.processedFiles.length; i++) {
                 const processedFile = msg.processedFiles[i];
-                const vx = validVertices[i];
-                const ext = extname(processedFile.fileLocalPath).toLowerCase();
-                const uploadFileType = SUBTITLE_EXT.includes(ext) ? 'subtitle' : 'video';
-                processedFile.fileUri = await this.s3Service.upload(processedFile.fileLocalPath, uploadFileType, vx.id);
+                const vx = outputVertices[i];
+                processedFile.fileUri = await this.s3Service.upload(processedFile.fileLocalPath, uploadType(vx), vx.id);
                 logger.info(`Uploaded ${processedFile.fileUri}`);
             }
             for (const keyframeImagePath of keyframeImagePathList) {
@@ -322,9 +325,15 @@ export class JobExecutor implements JobApplication {
                 logger.info(`Uploaded ${keyframeImagePath.fileUri}`);
             }
             msg.metadata.thumbnailPath.fileUri = await this.s3Service.upload(thumbnailPath.fileLocalPath, 'image');
-            await this._rabbitmqService.publish(VIDEO_MANAGER_EXCHANGE, VIDEO_COMPLETE_QUEUE, msg);
-        } else {
-            await this._rabbitmqService.publish(VIDEO_MANAGER_EXCHANGE, VIDEO_MANAGER_GENERAL, msg);
+        }
+        const published = await this._rabbitmqService.publish(VIDEO_MANAGER_EXCHANGE, useS3 ? VIDEO_COMPLETE_KEY : VIDEO_MANAGER_GENERAL, msg);
+        const translation = outputVertices.find(v => v.actionType === ActionType.TranslateSubtitle);
+        if (published && job.status === JobStatus.Finished && translation) {
+            try {
+                await publishTranslationTerms(job.jobMessage, translation, this._databaseService.getTranslationGuideRepository());
+            } catch {
+                logger.warn(`Failed to publish subtitle suggestions for job ${job.id}`);
+            }
         }
     }
 

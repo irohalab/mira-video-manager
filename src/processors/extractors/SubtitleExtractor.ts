@@ -87,7 +87,7 @@ export class SubtitleExtractor implements Extractor {
                     }
                 }
             }
-            if (trackId === -1 && lastSubTrackId !== -1 && subCount === 1) {
+            if (trackId === -1 && lastSubTrackId !== -1 && subCount === 1 && !this.action.extraData?.strictIndex) {
                 trackId = lastSubTrackId;
             }
         } else {
@@ -102,7 +102,7 @@ export class SubtitleExtractor implements Extractor {
             this.vertex.outputPath = this.vertex.outputPath + this.getOutputExtFromCodeName(streamsInfo[trackId].codec_name);
         }
 
-        return ['-i', this.inputPath, '-map', `0:${trackId}`];
+        return ['-i', this.inputPath, '-map', `0:${streamsInfo[trackId].index}`];
     }
 
     public getInputPath(): string | null {

@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 IROHA LAB
+ * Copyright 2026 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -31,6 +31,9 @@ import { FakeSessionRepository } from './FakeSessionRepository';
 import { Session } from '../entity/Session';
 import { VideoProcessRule } from '../entity/VideoProcessRule';
 import { FakeVideoProcessRuleRepository } from './FakeVideoProcessRuleRepository';
+import { TranslationGuide } from '../entity/TranslationGuide';
+import { TranslationGuideRepository } from '../repository/TranslationGuideRepository';
+import { FakeTranslationGuideRepository } from './FakeTranslationGuideRepository';
 
 @injectable()
 export class FakeDatabaseService implements DatabaseService {
@@ -39,6 +42,11 @@ export class FakeDatabaseService implements DatabaseService {
     private jobRepo = new FakeJobRepository({} as SqlEntityManager, Job);
     private sessionRepo = new FakeSessionRepository({} as SqlEntityManager, Session);
     private videoProcessRuleRepo = new FakeVideoProcessRuleRepository({} as SqlEntityManager, VideoProcessRule);
+    private guideRepo = new FakeTranslationGuideRepository({} as SqlEntityManager, TranslationGuide);
+
+    public getTranslationGuideRepository(): TranslationGuideRepository {
+        return this.guideRepo;
+    }
 
     public getSessionRepository(useRequestContext?: boolean): SessionRepository {
         return this.sessionRepo;

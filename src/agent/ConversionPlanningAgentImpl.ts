@@ -15,11 +15,11 @@
  */
 
 import { spawn } from 'child_process';
-import { copyFile, mkdir, readdir, readFile, rm, stat } from 'fs/promises';
+import { copyFile, mkdir, readdir, rm, stat, writeFile } from 'fs/promises';
 import { Font, FontCollection, open as openFont } from 'fontkit';
 import { inject, injectable } from 'inversify';
 import { nanoid } from 'nanoid';
-import { basename, dirname, extname, join } from 'path';
+import { dirname, extname, join } from 'path';
 import { TYPES } from '@irohalab/mira-shared';
 import { ActionMap } from '../domains/ActionMap';
 import { ActionType } from '../domains/ActionType';
@@ -27,11 +27,16 @@ import { AgentConfig } from '../domains/AgentConfig';
 import { ConvertAction } from '../domains/ConvertAction';
 import { ExtractAction } from '../domains/ExtractAction';
 import { AUDIO_FILE_EXT, SUBTITLE_EXT, VIDEO_FILE_EXT } from '../domains/FilenameExtensionConstants';
+import { MediaProbeResult } from '../domains/Media/MediaProbeResult';
+import { TranslateSubtitleAction } from '../domains/TranslateSubtitleAction';
+import { TranslationConfigError } from '../domains/TranslationConfigError';
 import { ValidateAction } from '../domains/ValidateAction';
 import { Vertex } from '../entity/Vertex';
 import { ExtractorInitiator } from '../processors/ExtractorFactory';
 import { AudioExtractor } from '../processors/extractors/AudioExtractor';
+import { readRarSubtitle } from '../processors/extractors/FileExtractor';
 import { ProfileFactoryInitiator } from '../processors/profiles/ProfileFactory';
+import { S3Service } from '../services/S3Service';
 import { TYPES_VM } from '../TYPES';
 import { ConfigManager } from '../utils/ConfigManager';
 import { AudioStream } from '../utils/Runtime/AudioStream';
@@ -51,7 +56,20 @@ import {
 } from './ConversionPlanningAgent';
 import { LlmApiError } from './LlmApiError';
 import { LlmClient, LlmMessage, LlmToolDefinition, LlmUsage } from './LlmClient';
-import { compilePlanToActionMap, PlannedNode } from './PlanGraphCompiler';
+import { compilePlanToActionMap, PlannedNode, translationInputs } from './PlanGraphCompiler';
+import { allowsTranslation, indexSelector, inspectSubtitlePolicy, scriptExtraction, SubtitlePolicy } from './translation/SubtitlePolicy';
+import { SubtitleWorker } from './translation/SubtitleWorker';
+import { readScript } from './translation/TimedText';
+
+interface PlanningState {
+    probe: () => Promise<MediaProbeResult>;
+    subtitles: SubtitleWorker;
+    subtitlePolicy: () => Promise<SubtitlePolicy>;
+    getConsecutiveFailures: () => number;
+    setConsecutiveFailures: (v: number) => void;
+    maxDryRunFailures: number;
+    onVerifiedPlan: (map: ActionMap) => void;
+}
 
 const AGENT_ABORT_CODES = new Set<string>([
     'CORRUPT_OR_UNPROBABLE_MEDIA',
@@ -74,11 +92,7 @@ const BITMAP_SUBTITLE_CODECS = new Set<string>([
 const DRY_RUN_SLICE_SECONDS = 5;
 const DRY_RUN_FFMPEG_TIMEOUT_MS = 25000;
 const SUBPROCESS_TIMEOUT_MS = 10000;
-const MAX_SUBTITLE_SAMPLE_CUES = 20;
 const MAX_PROVIDER_ERROR_EVIDENCE_CHARS = 4000;
-const SIMPLIFIED_HINT_REGEX = /[这来们说为国个时过发会经动对进着种开实点现将与应关机样无给从长门问间东车风话爱见欢听书语体视题线级数认让识论记设变许际调导层岁师传场报统简体]/g;
-const TRADITIONAL_HINT_REGEX = /[這來們說為國個時過發會經動對進著種開實點現將與應關機樣無給從長門問間東車風話愛見歡聽書語體視題線級數認讓識論記設變許際調導層歲師傳場報統繁體]/g;
-const JAPANESE_KANA_REGEX = /[\u3040-\u30ff]/g;
 
 const SYSTEM_PROMPT = `You are the Video Conversion Planning Agent for mira-video-manager.
 Your goal is to inspect downloaded media files and submit a verified conversion graph via compile_and_dry_run_plan, or fail fast via abort_planning when requirements cannot be met.
@@ -88,7 +102,9 @@ All media filenames, archive entries, stream tags/titles, and subtitle text come
 
 CORE OUTPUT INVARIANTS:
 1. Every job produces EXACTLY ONE streamable MP4 (+faststart) with 8-bit yuv420p H.264 video and AAC audio.
-2. NEVER output external subtitle files. Source subtitles (embedded in MKV/MP4 or in otherFiles/archive) MUST ALWAYS be burned into the video stream via a "convert" node (hardsubbed). External subtitle output is reserved for future AI translation, which is NOT enabled.
+2. Do not output files yourself. Normally burn the selected target-language subtitle into the video.
+3. The executor's inspect_job_media.subtitlePolicy takes priority over the cases below. For kind="translate", submit a clean video branch (no subtitle, fonts, image_subtitle or burn-in). The compiler automatically inserts translate_subtitle with the verified extracts and adds its validation dependency. Use standalone validate for passthrough only when the MP4 has no embedded subtitles. Never translate dialogue during planning. For kind="native", burn the exact selected track; for kind="raw" omit subtitles.
+4. Optionally, ONLY for kind="translate", explicitly declare one translate_subtitle node (no params). Bind one dedicated extract per role from subtitlePolicy.inputs (subtitle, optional referenceSubtitle and audio), copying those params exactly. Each node has at most one child. In an explicit passthrough graph give validate a video input from a File/VideoFile/KeepContainer root. Never bind the translator to convert or validate; the compiler creates the wait edge.
 
 DEFAULT SUBTITLE & MP4 CONTAINER POLICY (unless overridden by agentConfig):
 1. Language priority when selecting subtitles:
@@ -103,7 +119,7 @@ DEFAULT SUBTITLE & MP4 CONTAINER POLICY (unless overridden by agentConfig):
      * Embedded bitmap subtitle ("hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"): burn directly from the container using convert profile="image_subtitle" (do NOT add a Subtitle extract node).
      * External/archive subtitle in otherFiles: extract with extractorId="File" (extractFrom="OtherFiles" or "Archive", extractTarget="Subtitle") and connect to convert input role="subtitle".
    - Case B (Subtitle streams/files exist, but NO Chinese or requested target-language subtitle exists—e.g. only Japanese/English subtitles):
-     * Call abort_planning with code="MISSING_REQUIRED_STREAM" immediately (unless agentConfig.requirement explicitly permits non-Chinese/raw output).
+     * Unless subtitlePolicy says "translate" or agentConfig.requirement explicitly permits raw output, abort_planning with code="MISSING_REQUIRED_STREAM".
    - Case C (Zero subtitle streams AND no subtitle/archive in otherFiles — e.g. already-hardsubbed MP4 release):
      * If agentConfig.subtitleRequired === true: call abort_planning with code="MISSING_REQUIRED_STREAM".
      * Otherwise: validate or convert video + audio directly without subtitle nodes.
@@ -161,7 +177,7 @@ WORKFLOW:
 3. Call compile_and_dry_run_plan to verify your nodes[] graph on a 5-second dry-run slice.
 4. Once compile_and_dry_run_plan returns valid=true, finish your response without further tool calls.`;
 
-const PLANNING_TOOLS: LlmToolDefinition[] = [
+const planningTools = (translation: boolean): LlmToolDefinition[] => [
     {
         name: 'inspect_job_media',
         description: 'Probe videoFile and otherFiles with ffprobe/unrar, returning playability flags, stream indices, codecs, dispositions, tags, font attachments, and archive entries.',
@@ -225,13 +241,13 @@ const PLANNING_TOOLS: LlmToolDefinition[] = [
                         type: 'object',
                         properties: {
                             id: { type: 'string' },
-                            type: { type: 'string', enum: ['extract', 'convert', 'validate'] },
+                            type: { type: 'string', enum: ['extract', 'convert', 'validate', ...(translation ? ['translate_subtitle'] : [])] },
                             inputs: {
                                 type: 'array',
                                 items: {
                                     type: 'object',
                                     properties: {
-                                        role: { type: 'string', enum: ['video', 'audio', 'subtitle', 'fonts'] },
+                                        role: { type: 'string', enum: ['video', 'audio', 'subtitle', 'fonts', ...(translation ? ['referenceSubtitle'] : [])] },
                                         fromNodeId: { type: 'string' }
                                     },
                                     required: ['role', 'fromNodeId'],
@@ -340,6 +356,22 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
             : timeoutController.signal;
 
         const initialPrompt = this.buildInitialUserPrompt(input);
+        const privatePlan = allowsTranslation(input.jobMessage);
+        const privateText = new Set<string>();
+        if (privatePlan) {
+            const { agentConfig, videoFile, fileMapping } = input.jobMessage;
+            for (const value of [
+                initialPrompt, agentConfig?.requirement, agentConfig?.translationPrompt,
+                input.videoLocalPath, videoFile?.filename, fileMapping?.filePath,
+                ...input.otherLocalPaths.flatMap(file => [file.localPath, file.filename]),
+                llmCfg.apiKey, llmCfg.listenerApiKey
+            ]) {
+                if (value) {
+                    privateText.add(value);
+                }
+            }
+        }
+        const tools = planningTools(privatePlan);
         const messages: LlmMessage[] = [
             {
                 role: 'user',
@@ -352,7 +384,7 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
             model: llmCfg.planningModel,
             startedAt,
             status: 'running',
-            initialPrompt,
+            initialPrompt: privatePlan ? '' : initialPrompt,
             turns: []
         };
         const totalUsage: LlmUsage = {
@@ -373,11 +405,29 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
             type: 'start',
             timestamp: startedAt,
             model: llmCfg.planningModel,
-            initialPrompt
+            initialPrompt: trace.initialPrompt
         });
 
         let consecutiveDryRunFailures = 0;
         let verifiedActionMap: ActionMap | null = null;
+        let probe: Promise<MediaProbeResult>;
+        let policy: Promise<SubtitlePolicy>;
+        await using subtitles = new SubtitleWorker(combinedSignal);
+        const state: PlanningState = {
+            subtitles,
+            probe: () => probe ??= probeMedia(input.videoLocalPath),
+            subtitlePolicy: () => policy ??= state.probe().then(async result => {
+                const selected = await inspectSubtitlePolicy(input, result, llmCfg, combinedSignal, subtitles);
+                if (selected?.kind === 'translate' && this._configManager.storageType() === 'S3') {
+                    S3Service.archiveBucket(this._configManager);
+                }
+                return selected;
+            }),
+            getConsecutiveFailures: () => consecutiveDryRunFailures,
+            setConsecutiveFailures: (v) => { consecutiveDryRunFailures = v; },
+            maxDryRunFailures,
+            onVerifiedPlan: (actionMap) => { verifiedActionMap = actionMap; }
+        };
 
         try {
             for (let turn = 1; turn <= maxTurns; turn++) {
@@ -389,7 +439,7 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                         model: llmCfg.planningModel,
                         systemPrompt: SYSTEM_PROMPT,
                         messages,
-                        tools: PLANNING_TOOLS,
+                        tools,
                         temperature: 0,
                         signal: combinedSignal
                     });
@@ -416,11 +466,12 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                 }
 
                 const turnTimestamp = new Date().toISOString();
+                const assistantContent = plannerLogContent(turnResult.content, privateText);
                 const turnLog: AgentPlanningTurnLog = {
                     turn,
                     timestamp: turnTimestamp,
-                    assistantContent: turnResult.content,
-                    ...(turnResult.reasoningContent ? { reasoningSummary: turnResult.reasoningContent } : {}),
+                    assistantContent,
+                    ...(!privatePlan && turnResult.reasoningContent ? { reasoningSummary: turnResult.reasoningContent } : {}),
                     toolCalls: [],
                     ...(turnResult.usage ? { usage: turnResult.usage } : {})
                 };
@@ -430,14 +481,14 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                     type: 'assistant_turn',
                     turn,
                     timestamp: turnTimestamp,
-                    assistantContent: turnResult.content,
-                    ...(turnResult.reasoningContent ? { reasoningSummary: turnResult.reasoningContent } : {}),
+                    assistantContent,
+                    ...(turnLog.reasoningSummary ? { reasoningSummary: turnLog.reasoningSummary } : {}),
                     ...(turnResult.usage ? { usage: turnResult.usage } : {}),
                     ...(trace.totalUsage ? { totalUsage: { ...trace.totalUsage } } : {}),
                     toolCalls: turnResult.toolCalls.map((tc) => ({
                         toolCallId: tc.id,
                         toolName: tc.name,
-                        arguments: tc.arguments || {}
+                        arguments: privatePlan ? {} : tc.arguments || {}
                     }))
                 });
 
@@ -446,7 +497,7 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                     ? ` (tokens: ${turnResult.usage.promptTokens ?? 0} in / ${turnResult.usage.completionTokens ?? 0} out)`
                     : '';
                 input.logger?.info(
-                    calledNames.length > 0
+                    privatePlan ? `[Agent Turn ${turn}]${usageSuffix}` : calledNames.length > 0
                         ? `[Agent Turn ${turn}] Calling tool(s): ${calledNames.join(', ')}${usageSuffix}`
                         : `[Agent Turn ${turn}] Assistant responded (${(turnResult.content || '').slice(0, 160)})${usageSuffix}`
                 );
@@ -463,7 +514,7 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                     if (verifiedActionMap) {
                         const finishedAt = new Date().toISOString();
                         trace.status = 'succeeded';
-                        trace.summary = turnResult.content || undefined;
+                        trace.summary = assistantContent || undefined;
                         trace.finishedAt = finishedAt;
                         await emitEvent({
                             type: 'finish',
@@ -475,7 +526,7 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                         return {
                             actionMap: verifiedActionMap,
                             turnsUsed: turn,
-                            summary: turnResult.content || undefined,
+                            summary: trace.summary,
                             trace
                         };
                     }
@@ -496,11 +547,11 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                     this.throwIfAborted(combinedSignal, input.signal);
 
                     if (toolCall.arguments?._parseError) {
-                        const parseErrMsg = `Invalid JSON arguments: ${toolCall.arguments._parseError}`;
+                        const parseErrMsg = privatePlan ? 'Invalid JSON arguments' : `Invalid JSON arguments: ${toolCall.arguments._parseError}`;
                         turnLog.toolCalls.push({
                             toolCallId: toolCall.id,
                             toolName: toolCall.name,
-                            arguments: toolCall.arguments,
+                            arguments: privatePlan ? {} : toolCall.arguments,
                             error: parseErrMsg,
                             durationMs: 0
                         });
@@ -526,7 +577,7 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                     const toolRecord: AgentToolExecutionRecord = {
                         toolCallId: toolCall.id,
                         toolName: toolCall.name,
-                        arguments: toolCall.arguments || {},
+                        arguments: privatePlan ? {} : toolCall.arguments || {},
                         durationMs: 0
                     };
                     turnLog.toolCalls.push(toolRecord);
@@ -537,15 +588,15 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                             toolCall.arguments || {},
                             input,
                             combinedSignal,
-                            {
-                                getConsecutiveFailures: () => consecutiveDryRunFailures,
-                                setConsecutiveFailures: (v) => { consecutiveDryRunFailures = v; },
-                                maxDryRunFailures,
-                                onVerifiedPlan: (actionMap) => { verifiedActionMap = actionMap; }
-                            }
+                            state
                         );
                         toolRecord.durationMs = Date.now() - toolStartMs;
-                        toolRecord.output = toolOutput;
+                        if (privatePlan && toolCall.name === 'sample_subtitle' && Array.isArray(toolOutput.sampleCues)) {
+                            for (const cue of toolOutput.sampleCues) {
+                                privateText.add(cue);
+                            }
+                        }
+                        toolRecord.output = privatePlan ? { valid: toolOutput.valid } : toolOutput;
 
                         await emitEvent({
                             type: 'tool_result',
@@ -554,7 +605,7 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                             toolCallId: toolCall.id,
                             toolName: toolCall.name,
                             durationMs: toolRecord.durationMs,
-                            output: toolOutput
+                            output: toolRecord.output
                         });
 
                         messages.push({
@@ -565,7 +616,8 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                         });
                     } catch (toolErr) {
                         toolRecord.durationMs = Date.now() - toolStartMs;
-                        toolRecord.error = (toolErr as Error)?.message || String(toolErr);
+                        toolRecord.error = privatePlan && !(toolErr instanceof TranslationConfigError)
+                            ? 'Planning tool failed' : (toolErr as Error)?.message || String(toolErr);
                         await emitEvent({
                             type: 'tool_result',
                             turn,
@@ -582,7 +634,7 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                 if (turn === maxTurns && verifiedActionMap) {
                     const finishedAt = new Date().toISOString();
                     trace.status = 'succeeded';
-                    trace.summary = turnResult.content || undefined;
+                    trace.summary = assistantContent || undefined;
                     trace.finishedAt = finishedAt;
                     await emitEvent({
                         type: 'finish',
@@ -594,7 +646,7 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                     return {
                         actionMap: verifiedActionMap,
                         turnsUsed: turn,
-                        summary: turnResult.content || undefined,
+                        summary: trace.summary,
                         trace
                     };
                 }
@@ -607,6 +659,12 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
         } catch (err) {
             const finishedAt = new Date().toISOString();
             trace.finishedAt = finishedAt;
+            if (err instanceof TranslationConfigError) {
+                err = new AgentPlanningError('TRANSLATION_CONFIG_ERROR', err.message);
+            } else if (privatePlan && !input.signal?.aborted) {
+                const code = err instanceof AgentPlanningError ? err.code : 'CORRUPT_OR_UNPROBABLE_MEDIA';
+                err = new AgentPlanningError(code, `Translation planning failed: ${code}`);
+            }
             if (err instanceof AgentPlanningError) {
                 trace.status = 'aborted';
                 trace.abortCode = err.code;
@@ -664,6 +722,7 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                 requirement: cfg.requirement || null,
                 targetSubtitleLanguage: cfg.targetSubtitleLanguage || 'zh (Simplified Chinese > Traditional Chinese)',
                 subtitleRequired: Boolean(cfg.subtitleRequired),
+                allowAiTranslation: allowsTranslation(input.jobMessage),
                 preferredAudioLanguage: cfg.preferredAudioLanguage || null
             }
         };
@@ -675,18 +734,13 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
         args: Record<string, any>,
         input: PlanningInput,
         signal: AbortSignal,
-        state: {
-            getConsecutiveFailures: () => number;
-            setConsecutiveFailures: (v: number) => void;
-            maxDryRunFailures: number;
-            onVerifiedPlan: (map: ActionMap) => void;
-        }
+        state: PlanningState
     ): Promise<Record<string, unknown>> {
         switch (name) {
             case 'inspect_job_media':
-                return await this.toolInspectJobMedia(input);
+                return await this.toolInspectJobMedia(input, state);
             case 'sample_subtitle':
-                return await this.toolSampleSubtitle(args, input, signal);
+                return await this.toolSampleSubtitle(args, input, signal, state.subtitles);
             case 'list_installed_fonts':
                 return await this.toolListInstalledFonts();
             case 'compile_and_dry_run_plan':
@@ -706,10 +760,10 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
         }
     }
 
-    private async toolInspectJobMedia(input: PlanningInput): Promise<Record<string, unknown>> {
+    private async toolInspectJobMedia(input: PlanningInput, state: PlanningState): Promise<Record<string, unknown>> {
         let videoInspection: Record<string, unknown>;
         try {
-            const probeResult = await probeMedia(input.videoLocalPath);
+            const probeResult = await state.probe();
             const mc = new MediaContainer(probeResult);
             const streams = probeResult.streams || [];
             const videoStreams = streams
@@ -825,8 +879,13 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
             otherFilesInspection.push(entry);
         }
 
+        const policy = videoInspection.probeOk ? await state.subtitlePolicy() : undefined;
         return {
             videoFile: videoInspection,
+            subtitlePolicy: policy?.kind === 'translate' ? {
+                kind: policy.kind, source: policy.translation.source,
+                inputs: Object.fromEntries(translationInputs(policy.translation))
+            } : policy,
             otherFiles: otherFilesInspection,
             fileMapping: input.jobMessage.fileMapping || null
         };
@@ -848,7 +907,8 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
     private async toolSampleSubtitle(
         args: Record<string, any>,
         input: PlanningInput,
-        signal: AbortSignal
+        signal: AbortSignal,
+        subtitles: SubtitleWorker
     ): Promise<Record<string, unknown>> {
         const source = args.source;
         if (source === 'embedded') {
@@ -878,21 +938,20 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                 codec_name: stream.codec_name,
                 isBitmap: false,
                 tags: stream.tags || null,
-                ...this.parseSubtitleSample(rawText)
+                ...await subtitles.run({ type: 'sample', data: rawText })
             };
         }
 
         if (source === 'other_file') {
             const matched = this.resolveOtherFile(args, input.otherLocalPaths || []);
-            if (!matched) {
+            if (!matched || !SUBTITLE_EXT.includes(extname(matched.filename).toLowerCase())) {
                 return { error: `File "${args.filename ?? args.otherFileIndex}" not found in otherFiles` };
             }
-            const rawBuf = await readFile(matched.localPath);
-            const rawText = this.decodeSubtitleBuffer(rawBuf);
+            const rawBuf = await readScript(matched.localPath, signal);
             return {
                 source: 'other_file',
                 filename: matched.filename,
-                ...this.parseSubtitleSample(rawText)
+                ...await subtitles.run({ type: 'sample', data: rawBuf })
             };
         }
 
@@ -901,27 +960,21 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
             if (!matched) {
                 return { error: `Archive "${args.filename ?? args.otherFileIndex}" not found in otherFiles` };
             }
-            const entryName = typeof args.archiveEntry === 'string' ? basename(args.archiveEntry) : '';
+            const entryName = typeof args.archiveEntry === 'string' ? args.archiveEntry : '';
             if (!entryName) {
                 return { error: 'archiveEntry is required when source="archive"' };
             }
-            const scratchDir = join(dirname(input.videoLocalPath), `.agent-sub-${nanoid(6)}`);
-            await mkdir(scratchDir, { recursive: true });
             try {
-                await this.runProcess('unrar', ['e', '-y', matched.localPath, entryName, scratchDir], SUBPROCESS_TIMEOUT_MS, signal);
-                const files = await readdir(scratchDir);
-                if (files.length === 0) {
-                    return { error: `Entry "${entryName}" could not be extracted from archive "${matched.filename}"` };
-                }
-                const rawBuf = await readFile(join(scratchDir, files[0]));
+                const rawBuf = await readRarSubtitle(matched.localPath, entryName, signal);
                 return {
                     source: 'archive',
                     filename: matched.filename,
                     archiveEntry: entryName,
-                    ...this.parseSubtitleSample(this.decodeSubtitleBuffer(rawBuf))
+                    ...await subtitles.run({ type: 'sample', data: rawBuf })
                 };
-            } finally {
-                await rm(scratchDir, { recursive: true, force: true });
+            } catch {
+                signal.throwIfAborted();
+                return { error: 'Invalid or unreadable archive subtitle entry' };
             }
         }
 
@@ -989,12 +1042,7 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
         args: Record<string, any>,
         input: PlanningInput,
         signal: AbortSignal,
-        state: {
-            getConsecutiveFailures: () => number;
-            setConsecutiveFailures: (v: number) => void;
-            maxDryRunFailures: number;
-            onVerifiedPlan: (map: ActionMap) => void;
-        }
+        state: PlanningState
     ): Promise<Record<string, unknown>> {
         const recordFailure = (stage: 'compile' | 'dry_run', errors: string[], ffmpegStderr?: string) => {
             const failures = state.getConsecutiveFailures() + 1;
@@ -1016,7 +1064,12 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
             };
         };
 
-        const compileRes = compilePlanToActionMap(args.nodes as PlannedNode[]);
+        const policy = await state.subtitlePolicy();
+        const translation = policy?.kind === 'translate' ? policy.translation : undefined;
+        if (Array.isArray(args.nodes) && args.nodes.some(n => n?.outputArtifact)) {
+            return recordFailure('compile', ['The executor owns output metadata']);
+        }
+        const compileRes = compilePlanToActionMap(args.nodes as PlannedNode[], translation);
         if (!compileRes.valid) {
             return recordFailure('compile', compileRes.errors || []);
         }
@@ -1025,6 +1078,27 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
         const requiredSubErrors = await this.checkSubtitleRequiredConstraint(actionMap, input);
         if (requiredSubErrors.length > 0) {
             return recordFailure('compile', requiredSubErrors);
+        }
+
+        if (policy?.kind === 'native' || policy?.kind === 'raw') {
+            const convert = Object.values(actionMap).find(act => act.type === ActionType.Convert) as ConvertAction;
+            const subtitle = actionMap[convert?.inputBindings?.subtitle] as ExtractAction;
+            const image = convert?.profile === 'image_subtitle';
+            if (policy.kind === 'raw') {
+                if (image || subtitle) {
+                    return recordFailure('compile', ['No usable target track; omit subtitle inputs']);
+                }
+            } else if ('bitmapIndex' in policy.track) {
+                if (!image) {
+                    return recordFailure('compile', ['Burn the selected native bitmap with image_subtitle']);
+                }
+                convert.profileExtraData = { ...convert.profileExtraData, ...indexSelector(policy.track.bitmapIndex) };
+            } else {
+                if (!subtitle || (convert.profile === 'structured' && convert.profileExtraData?.subtitle?.burnIn === false)) {
+                    return recordFailure('compile', ['Burn the selected native text track']);
+                }
+                Object.assign(subtitle, scriptExtraction(policy.track));
+            }
         }
 
         const streamCopyErrors = await this.checkUnnecessaryStreamReencode(actionMap, input);
@@ -1057,7 +1131,7 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                     vx.outputPath = join(scratchDir, extClone.outputFilename || vx.id);
 
                     const extractor = this._extractorFactory(vx, () => undefined);
-                    const cmd = await extractor.extractCMD();
+                    const cmd = await extractor.extractCMD(signal);
                     if (!cmd) {
                         const inPath = extractor.getInputPath();
                         if (inPath && inPath !== vx.outputPath) {
@@ -1095,23 +1169,41 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                         signal
                     );
                     scratchOutputs.set(act.id, outMp4);
+                } else if (act.type === ActionType.TranslateSubtitle) {
+                    const bindings = (act as TranslateSubtitleAction).inputBindings;
+                    if (bindings.audio) {
+                        const audio = await probeMedia(scratchOutputs.get(bindings.audio));
+                        if (audio.streams.length !== 1 || audio.streams[0].codec_type !== 'audio') {
+                            return recordFailure('dry_run', ['Listener audio extraction failed']);
+                        }
+                    }
+                    const read = async (id: string, track: typeof translation.source) => ({
+                        bytes: await readScript(scratchOutputs.get(id), signal), language: track.language, format: track.format
+                    });
+                    const format = translation.config.translationFormat || 'vtt';
+                    const path = join(scratchDir, `dry_${act.id}.${format}`);
+                    const preview = await state.subtitles.run({
+                        type: 'preview', format, durationMs: translation.durationMs,
+                        source: await read(bindings.subtitle, translation.source),
+                        reference: bindings.referenceSubtitle && await read(bindings.referenceSubtitle, translation.reference)
+                    });
+                    await writeFile(path, preview, { signal });
+                    scratchOutputs.set(act.id, path);
                 } else if (act.type === ActionType.Validate) {
                     const valAct = act as ValidateAction;
-                    const targetPath = valAct.upstreamActionIds.length === 1
-                        ? scratchOutputs.get(valAct.upstreamActionIds[0])
-                        : input.videoLocalPath;
+                    const videoId = valAct.inputBindings?.video ?? valAct.upstreamActionIds[0];
+                    const targetPath = videoId ? scratchOutputs.get(videoId) : input.videoLocalPath;
                     if (!targetPath) {
                         return recordFailure('dry_run', [`Missing video output for validate node "${valAct.id}"`]);
                     }
-                    const validationErrors = await this.validatePlayableVideo(targetPath, Boolean(valAct.requireStreamable));
+                    const validationErrors = await this.validatePlayableVideo(targetPath, Boolean(valAct.requireStreamable), !!translation);
                     if (validationErrors.length > 0) {
                         return recordFailure('dry_run', validationErrors);
                     }
                     scratchOutputs.set(act.id, targetPath);
                 }
 
-                // Verify terminal subtitle output exists
-                if (act.downstreamIds.length === 0 && act.outputArtifact?.kind === 'subtitle') {
+                if (act.outputArtifact?.kind === 'subtitle') {
                     const subOut = scratchOutputs.get(act.id);
                     if (!subOut) {
                         return recordFailure('dry_run', [`Subtitle output path missing for "${act.id}"`]);
@@ -1128,6 +1220,7 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                 warnings
             };
         } catch (err) {
+            signal.throwIfAborted();
             if (err instanceof AgentPlanningError) {
                 throw err;
             }
@@ -1138,11 +1231,14 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
         }
     }
 
-    private async validatePlayableVideo(filePath: string, requireStreamable: boolean): Promise<string[]> {
+    private async validatePlayableVideo(filePath: string, requireStreamable: boolean, cleanVideo: boolean): Promise<string[]> {
         const probeResult = await probeMedia(filePath);
         const mc = new MediaContainer(probeResult);
         const reasons: string[] = [];
 
+        if (cleanVideo && (mc.subtitlesCount() || mc.audioStreamCount() !== 1)) {
+            reasons.push('Translated output must contain one audio track and no embedded subtitles; remux the video');
+        }
         if (!mc.isPlayable()) {
             reasons.push(`Container format is not playable MP4 (format_name="${probeResult.format?.format_name}")`);
         } else if (requireStreamable && !mc.isStreamable()) {
@@ -1188,6 +1284,9 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
         }
 
         const actions = Object.values(actionMap);
+        if (actions.some(act => act.type === ActionType.TranslateSubtitle && act.outputArtifact?.clientPlayable)) {
+            return [];
+        }
         const convertActions = actions.filter((act): act is ConvertAction => act.type === ActionType.Convert);
         const hasStandaloneValidate = actions.some(
             (act) => act.type === ActionType.Validate && act.upstreamActionIds.length === 0
@@ -1393,125 +1492,6 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
         return stdout;
     }
 
-    private decodeSubtitleBuffer(buf: Buffer): string {
-        if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
-            return buf.subarray(2).toString('utf16le');
-        }
-        if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
-            const swapped = Buffer.from(buf.subarray(2));
-            swapped.swap16();
-            return swapped.toString('utf16le');
-        }
-        return buf.toString('utf8').replace(/^\uFEFF/, '');
-    }
-
-    private parseSubtitleSample(rawText: string): {
-        detectedFormat: 'ass' | 'vtt' | 'srt' | 'text';
-        referencedFonts: string[];
-        scriptStats: {
-            simplifiedHintChars: number;
-            traditionalHintChars: number;
-            japaneseKanaChars: number;
-        };
-        sampleCues: string[];
-    } {
-        const lines = rawText.split(/\r?\n/);
-        const isAss = rawText.includes('[Script Info]') || rawText.includes('[Events]');
-        const isVtt = lines[0]?.trim().startsWith('WEBVTT');
-        const referencedFonts = new Set<string>();
-        const sampleCues: string[] = [];
-        let allDialogueText = '';
-
-        if (isAss) {
-            let inStyles = false;
-            let inEvents = false;
-            let fontCol = 1;
-            let textCol = 9;
-
-            for (const line of lines) {
-                const trimmed = line.trim();
-                if (trimmed.startsWith('[')) {
-                    inStyles = /^\[V4\+?\s*Styles\]$/i.test(trimmed);
-                    inEvents = /^\[Events\]$/i.test(trimmed);
-                    continue;
-                }
-                if (inStyles && /^Format:/i.test(trimmed)) {
-                    const cols = trimmed.slice(7).split(',').map((c) => c.trim().toLowerCase());
-                    const idx = cols.indexOf('fontname');
-                    if (idx >= 0) {
-                        fontCol = idx;
-                    }
-                } else if (inStyles && /^Style:/i.test(trimmed)) {
-                    const cols = trimmed.slice(6).split(',');
-                    const fn = cols[fontCol]?.trim().replace(/^@/, '');
-                    if (fn) {
-                        referencedFonts.add(fn);
-                    }
-                } else if (inEvents && /^Format:/i.test(trimmed)) {
-                    const cols = trimmed.slice(7).split(',').map((c) => c.trim().toLowerCase());
-                    const idx = cols.indexOf('text');
-                    if (idx >= 0) {
-                        textCol = idx;
-                    }
-                } else if (inEvents && /^Dialogue:/i.test(trimmed)) {
-                    const parts = trimmed.slice(9).split(',');
-                    if (parts.length > textCol) {
-                        const rawCue = parts.slice(textCol).join(',');
-                        const fnMatch = rawCue.match(/\\fn([^\\}]+)/);
-                        if (fnMatch?.[1]) {
-                            referencedFonts.add(fnMatch[1].trim().replace(/^@/, ''));
-                        }
-                        const cleanCue = rawCue
-                            .replace(/\{[^}]*\}/g, '')
-                            .replace(/\\[Nn]/g, ' ')
-                            .trim();
-                        if (cleanCue) {
-                            allDialogueText += cleanCue + '\n';
-                            if (sampleCues.length < MAX_SUBTITLE_SAMPLE_CUES) {
-                                sampleCues.push(cleanCue.slice(0, 200));
-                            }
-                        }
-                    }
-                }
-            }
-            return {
-                detectedFormat: 'ass',
-                referencedFonts: Array.from(referencedFonts),
-                scriptStats: {
-                    simplifiedHintChars: (allDialogueText.match(SIMPLIFIED_HINT_REGEX) || []).length,
-                    traditionalHintChars: (allDialogueText.match(TRADITIONAL_HINT_REGEX) || []).length,
-                    japaneseKanaChars: (allDialogueText.match(JAPANESE_KANA_REGEX) || []).length
-                },
-                sampleCues
-            };
-        }
-
-        for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed || trimmed === 'WEBVTT' || /^\d+$/.test(trimmed) || trimmed.includes('-->')) {
-                continue;
-            }
-            const cleanLine = trimmed.replace(/<[^>]+>/g, '').trim();
-            if (cleanLine) {
-                allDialogueText += cleanLine + '\n';
-                if (sampleCues.length < MAX_SUBTITLE_SAMPLE_CUES) {
-                    sampleCues.push(cleanLine.slice(0, 200));
-                }
-            }
-        }
-
-        return {
-            detectedFormat: isVtt ? 'vtt' : (rawText.includes('-->') ? 'srt' : 'text'),
-            referencedFonts: [],
-            scriptStats: {
-                simplifiedHintChars: (allDialogueText.match(SIMPLIFIED_HINT_REGEX) || []).length,
-                traditionalHintChars: (allDialogueText.match(TRADITIONAL_HINT_REGEX) || []).length,
-                japaneseKanaChars: (allDialogueText.match(JAPANESE_KANA_REGEX) || []).length
-            },
-            sampleCues
-        };
-    }
-
     private runProcess(
         cmd: string,
         args: string[],
@@ -1551,4 +1531,15 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
             });
         });
     }
+}
+
+function plannerLogContent(content: string | null, privateText: Set<string>): string | null {
+    if (!content || !privateText.size) {
+        return content;
+    }
+    // Redact echoes only in the log copy, never in the provider's conversation history.
+    for (const value of [...privateText].sort((a, b) => b.length - a.length)) {
+        content = content.replaceAll(value, '[redacted]');
+    }
+    return content;
 }

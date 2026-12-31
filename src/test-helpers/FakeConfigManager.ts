@@ -33,6 +33,12 @@ export class FakeConfigManager implements ConfigManager {
     storageType(): 'S3' | 'Filesystem' {
         return 'Filesystem';
     }
+    public subtitleArchiveBucket(): string {
+        return '';
+    }
+    public bangumiProviderApiBaseUrl(): string | undefined {
+        return undefined;
+    }
     s3Config(): S3ClientConfig {
         throw new Error('Method not implemented.');
     }

@@ -1,5 +1,5 @@
 /*
- * Copyright 2023 IROHA LAB
+ * Copyright 2026 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,10 +21,12 @@ import { ExtractSource } from '../../domains/ExtractSource';
 import { ExtractTarget } from '../../domains/ExtractTarget';
 import { basename, dirname, extname, join } from 'path';
 import { AUDIO_FILE_EXT, SUBTITLE_EXT, VIDEO_FILE_EXT } from '../../domains/FilenameExtensionConstants';
-import { spawn } from 'child_process';
-import { mkdir, readdir } from 'fs/promises';
+import { execFile, spawn } from 'child_process';
+import { mkdir, readdir, writeFile } from 'fs/promises';
+import { promisify } from 'util';
 import { nanoid } from 'nanoid';
 import pino from 'pino';
+import { MAX_SCRIPT_BYTES } from '../../agent/translation/TimedText';
 
 const DEFAULT_REGEX = /(?:\.sc\.|\.tc\.|简体|繁體)/;
 
@@ -61,7 +63,7 @@ export class FileExtractor implements Extractor {
         this.inputPath = null;
         this.action = this.vertex.action as ExtractAction;
     }
-    public async extractCMD(): Promise<string[] | null> {
+    public async extractCMD(signal?: AbortSignal): Promise<string[] | null> {
         // just do nothing
         if (this.action.extractFrom === ExtractSource.VideoFile && this.action.extractTarget === ExtractTarget.KeepContainer) {
             this.inputPath = this.action.videoFilePath;
@@ -69,6 +71,23 @@ export class FileExtractor implements Extractor {
             return null;
         }
 
+        const index = this.action.extraData?.subtitleFileIndex;
+        if (index !== undefined && this.action.extractTarget === ExtractTarget.Subtitle) {
+            const source = this.action.otherFilePaths[index];
+            if (!Number.isInteger(index) || !source || !/^(ass|ssa|vtt|srt)$/.test(this.action.outputExtname)) {
+                throw new Error('Invalid selected subtitle file');
+            }
+            // Always give the selected script a unique, job-root filename, including nested sidecars.
+            this.vertex.outputPath += '.' + this.action.outputExtname;
+            if (this.action.extractFrom === ExtractSource.Archive) {
+                const data = await readRarSubtitle(source, this.action.extraData.archiveEntry, signal);
+                await writeFile(this.vertex.outputPath, data, { signal, flag: 'wx', mode: 0o600 });
+                this.inputPath = this.vertex.outputPath;
+            } else {
+                this.inputPath = source;
+            }
+            return null;
+        }
         if (this.action.extractFrom === ExtractSource.Archive) {
             this.inputPath = await this.findFromArchive();
         } else {
@@ -262,4 +281,14 @@ export class FileExtractor implements Extractor {
             return null;
         }
     }
+}
+
+export async function readRarSubtitle(archive: string, entry: string, signal?: AbortSignal): Promise<Buffer> {
+    if (!/\.rar$/i.test(archive) || typeof entry !== 'string' || !/\.(ass|ssa|vtt|srt)$/i.test(entry) ||
+        /^(?:[\\/@-]|\w:)|[?*\x00-\x1f]|(?:^|[\\/])\.\.(?:[\\/]|$)/.test(entry)) {
+        throw new Error('Invalid subtitle archive selection');
+    }
+    const { stdout } = await promisify(execFile)('unrar', ['p', '-inul', '-p-', archive, entry],
+        { encoding: 'buffer', timeout: COMMAND_TIMEOUT, maxBuffer: MAX_SCRIPT_BYTES, signal });
+    return stdout;
 }

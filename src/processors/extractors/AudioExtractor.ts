@@ -93,7 +93,7 @@ export class AudioExtractor implements Extractor {
                     }
                 }
             }
-            if (trackId === -1 && lastAudioTrack !== -1 && audioCount === 1) {
+            if (trackId === -1 && lastAudioTrack !== -1 && audioCount === 1 && !this.action.extraData?.strictIndex) {
                 trackId = lastAudioTrack;
             }
         } else {
@@ -108,7 +108,8 @@ export class AudioExtractor implements Extractor {
             this.vertex.outputPath = this.vertex.outputPath + this.getOutputExtFromCodeName(streamsInfo[trackId].codec_name);
         }
 
-        return ['-i', this.inputPath, '-map', `0:${trackId}`, '-c:a', 'copy'];
+        return ['-i', this.inputPath, '-map', `0:${streamsInfo[trackId].index}`, '-c:a', 'copy',
+            ...(this.action.extraData?.alignStart ? ['-avoid_negative_ts', 'make_zero'] : [])];
     }
 
     public getInputPath(): string | null {

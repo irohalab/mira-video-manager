@@ -19,6 +19,7 @@ import 'reflect-metadata';
 import { EventEmitter } from 'events';
 import { appendFile, mkdir, mkdtemp, rm } from 'fs/promises';
 import { Container } from 'inversify';
+import { Socket } from 'socket.io';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { RabbitMQService, Sentry, TYPES } from '@irohalab/mira-shared';
@@ -30,9 +31,13 @@ import { FakeSentry } from '../../test-helpers/FakeSentry';
 import { API_SERVER, bootstrap } from '../bootstrap';
 import { ActionType } from '../../domains/ActionType';
 import { JobStatus } from '../../domains/JobStatus';
+import { VertexStatus } from '../../domains/VertexStatus';
 import { Job } from '../../entity/Job';
-import { LOG_END_FLAG } from '../../utils/Logger';
+import { Vertex } from '../../entity/Vertex';
+import { LOG_END_FLAG, translatorLogPath } from '../../utils/Logger';
 import { AgentLogController } from '../socket-controller/AgentLogController';
+import { VertexLogController } from '../socket-controller/VertexLogController';
+import { earlierSuggestions } from '../../repository/TranslationGuideRepository';
 import supertest = require('supertest');
 
 function createApiServer(profilePath?: string) {
@@ -52,6 +57,21 @@ function createApiServer(profilePath?: string) {
 function closeServer(server: any): Promise<void> {
     return new Promise((resolve) => server.close(() => resolve()));
 }
+
+test.serial('manual reprocessing preserves the provider item and episode IDs on the download message', async t => {
+    const { server, container } = createApiServer();
+    t.teardown(() => closeServer(server));
+    const published: unknown[] = [];
+    container.get<RabbitMQService>(TYPES.RabbitMQService).publish = async (_exchange, _key, message) => {
+        published.push(message);
+        return true;
+    };
+    await supertest(server).post('/rule/video-file').send({
+        bangumiId: 'series', videoFileId: 'video', itemId: 'item-1', subItemId: 'episode-1',
+        fileUrl: 's3://bucket/video.mkv', filename: 'video.mkv'
+    }).expect(200);
+    t.like(published[0], { bangumiId: 'series', videoId: 'video', itemId: 'item-1', subItemId: 'episode-1' });
+});
 
 test.serial('RuleController validates explicit useAgent vs manual actions and returns detailed 400 error messages', async (t) => {
     const { server } = createApiServer();
@@ -192,6 +212,113 @@ test.serial('RuleController validates explicit useAgent vs manual actions and re
     } finally {
         await closeServer(server);
     }
+});
+
+test.serial('Opt-in translation settings round-trip without granting manual actions permission', async t => {
+    const { server } = createApiServer();
+    try {
+        const url = '/rule/bangumi/series-1';
+        const config = {
+            allowAiTranslation: true, subtitleRequired: true, translationPrompt: 'Use spoken Chinese.',
+            translationFormat: 'vtt', targetSubtitleLanguage: 'zh-Hans'
+        };
+        const rule = { name: 'Translation', bangumiId: 'series-1', useAgent: true, agentConfig: config };
+        const { body } = await supertest(server).post('/rule').send(rule).expect(200);
+        t.deepEqual(body.data.agentConfig, config);
+        const edited = { ...config, translationFormat: 'srt' };
+        await supertest(server).put(`/rule/${body.data.id}`).send({ ...rule, agentConfig: edited }).expect(200);
+        t.deepEqual((await supertest(server).get(url).expect(200)).body.data[0].agentConfig, edited);
+        for (const bad of [{ translationFormat: 'ass' }, { translationPrompt: 'a'.repeat(4001) }, { allowAiTranslation: 1 }]) {
+            await supertest(server).post('/rule').send({ ...rule, agentConfig: bad }).expect(400);
+        }
+        await supertest(server).post('/rule').send({ actions: { t: { id: 't', type: ActionType.TranslateSubtitle } } }).expect(400);
+    } finally {
+        await closeServer(server);
+    }
+});
+
+test.serial('Guide revisions, scoped pins, suggestions and decisions are per series and language', async t => {
+    const { server, container } = createApiServer();
+    try {
+        const path = '/rule/bangumi/series-1/translation-guide/zh-Hans';
+        const read = async () => (await supertest(server).get(path).expect(200)).body.data;
+        const initial = await read();
+        t.deepEqual(initial, { revision: 0, prompt: '', approvedTerms: [], suggestions: [] });
+        const key = { bangumiId: 'series-1', language: 'zh-Hans' };
+        const repo = container.get<DatabaseService>(TYPES.DatabaseService).getTranslationGuideRepository();
+        const proposals = ['Watch', 'Cat', 'Tea'].map(source => ({ source, target: '候选', cueIds: ['c1', 'c2'] }));
+        await repo.publish(key, 10, proposals);
+        await repo.publish(key, 2, proposals.slice(0, 1));
+        const proposed = await read();
+        t.is(proposed.suggestions.length, 3);
+        t.is(earlierSuggestions(proposed, 3)[0].source, 'Watch');
+        t.is(earlierSuggestions(proposed, 3).length, 1);
+        t.deepEqual(earlierSuggestions(proposed, 2), []);
+        t.deepEqual(earlierSuggestions(proposed), []);
+        t.deepEqual(proposed.approvedTerms, []);
+        const body = {
+            revision: proposed.revision, prompt: 'Brief dialogue',
+            approvedTerms: [{ source: 'Mike', aliases: ['Michael'], target: '麦克', scope: 'speaker:A' }],
+            decisions: proposed.suggestions.map(s => s.source === 'Watch' ? { id: s.id, action: 'correct', target: '守夜人' }
+                : { id: s.id, action: s.source === 'Cat' ? 'approve' : 'reject' })
+        };
+        await supertest(server).put(path).send({ ...body, approvedTerms: [
+            ...body.approvedTerms, { source: 'Michael', scope: 'speaker:A', target: '错' }
+        ] }).expect(400);
+        await supertest(server).put(path).send({ ...body, decisions: [{ id: 'unknown', action: 'approve' }] }).expect(400);
+        const saved = (await supertest(server).put(path).send(body).expect(200)).body.data;
+        t.is(saved.revision, proposed.revision + 1);
+        t.is(saved.approvedTerms.length, 3);
+        t.is(saved.approvedTerms.find(term => term.source === 'Watch').target, '守夜人');
+        await supertest(server).put(path).send(body).expect(409);
+        await repo.publish(key, 10, proposals);
+        t.deepEqual(await read(), saved);
+        t.deepEqual(saved.suggestions, []);
+        t.deepEqual(await repo.get({ ...key, language: 'ja' }), initial);
+    } finally {
+        await closeServer(server);
+    }
+});
+
+test('Translator replies stream and replay only for the requested translation vertex and an authenticated session', async t => {
+    const cfg = new FakeConfigManager();
+    cfg.profilePath = await mkdtemp(join(tmpdir(), 'mira-translator-log-'));
+    t.teardown(() => rm(cfg.profilePath, { recursive: true, force: true }));
+    const db = new FakeDatabaseService();
+    const sessionId = await db.getSessionRepository().newSession();
+    const controller = new VertexLogController(db, cfg);
+    const vertex = Object.assign(new Vertex(), {
+        jobId: 'job', actionType: ActionType.TranslateSubtitle, status: VertexStatus.Running
+    });
+    await db.getVertexRepository().save(vertex);
+    const path = translatorLogPath(cfg.jobLogPath(), vertex.jobId, vertex.id);
+    const request = { sessionId, jobId: vertex.jobId, vertexId: vertex.id, translationChat: true };
+    const stream = (payload: typeof request) => new Promise<string[]>((resolve, reject) => {
+        const lines: string[] = [];
+        const socket = Object.assign(new EventEmitter(), { disconnect() { this.emit('disconnect'); } });
+        socket.on('log:line', (line: string) => {
+            if (JSON.parse(line).msg !== LOG_END_FLAG) {
+                lines.push(line);
+            }
+        });
+        socket.on('log:line_end', () => resolve(lines));
+        socket.on('error', (message: string) => reject(new Error(message)));
+        controller.message(socket as Socket, payload).catch(reject);
+    });
+    await mkdir(join(cfg.jobLogPath(), vertex.jobId, 'translator'), { recursive: true });
+    const reply = JSON.stringify({ stage: 'review', range: 'c1-c4', response: { issues: [], suggestions: [] } });
+    const end = JSON.stringify({ msg: LOG_END_FLAG });
+    await appendFile(path, `${reply}\n${end}\n`);
+    const progress = JSON.stringify({ msg: 'Subtitle review c1-c4' });
+    await appendFile(join(cfg.jobLogPath(), vertex.jobId, `vertex-${vertex.id}.json`), `${progress}\n`);
+    t.deepEqual(await stream(request), [reply]);
+    vertex.status = VertexStatus.Finished;
+    t.deepEqual(await stream(request), [reply]);
+    t.deepEqual(await stream({ ...request, translationChat: false }), [progress]);
+    await t.throwsAsync(() => stream({ ...request, sessionId: 'wrong' }), { message: /session/ });
+    await t.throwsAsync(() => stream({ ...request, jobId: 'wrong' }), { message: /vertex/ });
+    vertex.actionType = ActionType.Convert;
+    await t.throwsAsync(() => stream(request), { message: /vertex/ });
 });
 
 test.serial('AgentLogController streams NDJSON planning events in real time while Running and replays Finished logs', async (t) => {

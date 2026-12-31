@@ -85,6 +85,8 @@ export interface ConfigManager extends BaseConfigManager {
      * bucket to store processed files.
      */
     s3publicConfig(): s3PublicConfig;
+    subtitleArchiveBucket(): string;
+    bangumiProviderApiBaseUrl(): string | undefined;
 
     /**
      * LLM configuration for Agent-mode planning and translation.

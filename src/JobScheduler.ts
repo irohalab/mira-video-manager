@@ -270,10 +270,12 @@ export class JobScheduler implements JobApplication {
         await this._databaseService.getJobRepository().save(job);
     }
 
-    private async dispatchJob(appliedRule: VideoProcessRule, msg: DownloadMQMessage): Promise<void> {
+    private async dispatchJob(appliedRule: VideoProcessRule, msg: DownloadMQMessage & Pick<JobMessage, 'itemId' | 'subItemId'>): Promise<void> {
         const jobMessage = new JobMessage();
         jobMessage.id = randomUUID();
         jobMessage.bangumiId = msg.bangumiId;
+        jobMessage.itemId = msg.itemId;
+        jobMessage.subItemId = msg.subItemId;
         jobMessage.videoId = msg.videoId;
         jobMessage.videoFile = msg.videoFile;
         jobMessage.otherFiles = msg.otherFiles;
@@ -281,7 +283,7 @@ export class JobScheduler implements JobApplication {
         jobMessage.downloadAppId = msg.downloadManagerId;
         jobMessage.downloadTaskId = msg.downloadTaskId;
         if (appliedRule) {
-            logger.info({message: 'condition matched', video_id: msg.videoId, video_file: msg.videoFile, rule: appliedRule});
+            logger.info({message: 'condition matched', video_id: msg.videoId, ruleId: appliedRule.id});
             jobMessage.jobType = JobType.NORMAL_JOB;
             if (appliedRule.useAgent) {
                 jobMessage.useAgent = true;

@@ -16,11 +16,13 @@
 
 import { ActionMap } from '../domains/ActionMap';
 import { ActionType } from '../domains/ActionType';
+import { translationLanguage } from '../domains/AgentConfig';
 import { ConvertAction, ConvertInputRole } from '../domains/ConvertAction';
 import { ExtractAction } from '../domains/ExtractAction';
 import { ExtractSource } from '../domains/ExtractSource';
 import { ExtractTarget } from '../domains/ExtractTarget';
 import { OutputArtifactFormat, OutputArtifactMeta } from '../domains/OutputArtifactMeta';
+import { TranslateSubtitleAction } from '../domains/TranslateSubtitleAction';
 import { ValidateAction } from '../domains/ValidateAction';
 import { AudioExtractor } from '../processors/extractors/AudioExtractor';
 import { DefaultExtractor } from '../processors/extractors/DefaultExtractor';
@@ -33,9 +35,10 @@ import { ImageSubtitleProfile } from '../processors/profiles/ImageSubtitleProfil
 import { SoundOnlyProfile } from '../processors/profiles/SoundOnlyProfile';
 import { StructuredProfile } from '../processors/profiles/StructuredProfile';
 import { VideoOnlyProfile } from '../processors/profiles/VideoOnlyProfile';
+import { indexSelector, scriptExtraction, VerifiedTranslation } from './translation/SubtitlePolicy';
 
 export interface PlannedNodeInput {
-    role: ConvertInputRole;
+    role: ConvertInputRole | 'referenceSubtitle';
     fromNodeId: string;
 }
 
@@ -120,12 +123,33 @@ function normalizeExt(ext?: string): string | undefined {
  * Deterministic compiler from unidirectional PlannedNode[] emitted by the LLM
  * into a validated bidirectional ActionMap ready for VertexManagerImpl.
  */
-export function compilePlanToActionMap(nodes: PlannedNode[]): CompilePlanResult {
+export function compilePlanToActionMap(nodes: PlannedNode[], translation?: VerifiedTranslation): CompilePlanResult {
     const errors: string[] = [];
     const warnings: string[] = [];
 
     if (!Array.isArray(nodes) || nodes.length === 0) {
         return { valid: false, errors: ['Plan must contain a non-empty nodes array'] };
+    }
+
+    if (translation) {
+        const { source, reference } = translation;
+        if (translation.config.allowAiTranslation !== true || !source || !translation.model ||
+            !ALL_SUBTITLE_FORMATS.has(source.format) || (reference && (!ALL_SUBTITLE_FORMATS.has(reference.format) ||
+                (source.streamIndex === reference.streamIndex && source.fileIndex === reference.fileIndex &&
+                source.archiveEntry === reference.archiveEntry))) ||
+            translation.listenerConfigured !== Boolean(translation.audio)) {
+            return { valid: false, errors: ['Translation is not permitted or listener input is missing'] };
+        }
+        nodes = completeTranslationGraph(nodes, translation);
+    }
+    const translator = nodes.find(n => n?.type === 'translate_subtitle');
+    const validator = nodes.find(n => n?.type === 'validate');
+    if (translator && !translation) {
+        return { valid: false, errors: ['translate_subtitle requires explicit permission and a verified missing-target policy'] };
+    }
+    if (translation && (nodes.filter(n => n?.type === 'translate_subtitle').length !== 1 ||
+        nodes.filter(n => n?.type === 'validate').length !== 1 || nodes.filter(n => n?.type === 'convert').length > 1)) {
+        return { valid: false, errors: ['Translation requires a single video producer and one final validator'] };
     }
 
     const nodeById = new Map<string, PlannedNode>();
@@ -135,7 +159,7 @@ export function compilePlanToActionMap(nodes: PlannedNode[]): CompilePlanResult 
             errors.push(`nodes[${idx}] must be an object`);
             continue;
         }
-        if (typeof node.id !== 'string' || !NODE_ID_REGEX.test(node.id)) {
+        if (typeof node.id !== 'string' || !NODE_ID_REGEX.test(node.id) || node.id in Object.prototype) {
             errors.push(`nodes[${idx}].id "${node.id}" must match /^[A-Za-z0-9_-]{1,48}$/`);
             continue;
         }
@@ -143,14 +167,13 @@ export function compilePlanToActionMap(nodes: PlannedNode[]): CompilePlanResult 
             errors.push(`Duplicate node id "${node.id}"`);
             continue;
         }
-        if (node.type === 'translate_subtitle') {
-            errors.push(
-                `Node "${node.id}" uses "translate_subtitle", which is deferred to Phase 2 and disabled. ` +
-                `If required target-language subtitles are missing, call abort_planning with MISSING_REQUIRED_STREAM.`
-            );
-            continue;
+        if ((node.inputs !== undefined && !Array.isArray(node.inputs)) || node.inputs?.some(i => !i || typeof i.fromNodeId !== 'string')) {
+            errors.push(`Invalid inputs for "${node.id}"`);
         }
-        if (node.type !== 'extract' && node.type !== 'convert' && node.type !== 'validate') {
+        if (translation && node.outputArtifact) {
+            errors.push('Artifact metadata is controlled by the executor');
+        }
+        if (node.type !== 'extract' && node.type !== 'convert' && node.type !== 'validate' && node.type !== 'translate_subtitle') {
             errors.push(`Node "${node.id}" has unsupported type "${(node as any).type}"`);
             continue;
         }
@@ -197,9 +220,31 @@ export function compilePlanToActionMap(nodes: PlannedNode[]): CompilePlanResult 
             if (p.extractorId === FileExtractor.Id && p.extractFrom === ExtractSource.VideoFile && p.extractTarget !== ExtractTarget.KeepContainer) {
                 errors.push(`Extract node "${node.id}" with extractorId="File" and extractFrom="VideoFile" only supports extractTarget="KeepContainer"`);
             }
-            if (p.extractorId === FileExtractor.Id && p.extractFrom === ExtractSource.Archive && !p.extraData?.archiveFileNameHint) {
+            if (p.extractorId === FileExtractor.Id && p.extractFrom === ExtractSource.Archive &&
+                !p.extraData?.archiveFileNameHint && !(translation && p.extraData?.archiveEntry)) {
                 errors.push(`Extract node "${node.id}" with extractFrom="Archive" requires params.extraData.archiveFileNameHint`);
             }
+            if (p.outputExtname !== undefined && !/^[a-z0-9]{1,10}$/.test(normalizeExt(p.outputExtname) || '')) {
+                errors.push(`Invalid extension on "${node.id}"`);
+            }
+        } else if (node.type === 'translate_subtitle') {
+            const expected = translationInputs(translation);
+            const seen = new Set<string>();
+            for (const inp of inputs) {
+                const parent = nodeById.get(inp.fromNodeId);
+                const spec = expected.get(inp.role);
+                if (!spec || seen.has(inp.role) || parent?.type !== 'extract' ||
+                    !matchesSelectedInput(parent.params as ExtractPlanParams, spec)) {
+                    errors.push(`Invalid, duplicate or unverified translation input "${inp.role}"`);
+                    continue;
+                }
+                seen.add(inp.role);
+                downstreamRefs.get(parent.id).push(node.id);
+            }
+            if (seen.size !== expected.size || new Set(inputs.map(i => i.fromNodeId)).size !== expected.size) {
+                errors.push('Missing or duplicate translation extraction');
+            }
+            inDegree.set(node.id, seen.size);
         } else if (node.type === 'convert') {
             const p = (node.params || {}) as ConvertPlanParams;
             const profile = p.profile || DefaultProfile.profileName;
@@ -239,6 +284,9 @@ export function compilePlanToActionMap(nodes: PlannedNode[]): CompilePlanResult 
                 if (inp.role === 'video' && upParams.extractTarget !== ExtractTarget.KeepContainer) {
                     errors.push(`Convert node "${node.id}" video input "${upNode.id}" must have extractTarget="KeepContainer"`);
                 }
+                if (translation && inp.role === 'video' && (upParams.extractFrom !== 'VideoFile' || upParams.extractorId !== 'File')) {
+                    errors.push('Translated video must come from the inspected video file');
+                }
                 if (inp.role === 'audio' && upParams.extractTarget !== ExtractTarget.AudioStream) {
                     errors.push(`Convert node "${node.id}" audio input "${upNode.id}" must have extractTarget="AudioStream"`);
                 }
@@ -252,6 +300,10 @@ export function compilePlanToActionMap(nodes: PlannedNode[]): CompilePlanResult 
 
             if (!seenRoles.has('video')) {
                 errors.push(`Convert node "${node.id}" must declare a "video" input`);
+            }
+            if (translation && (seenRoles.has('subtitle') || seenRoles.has('fonts') || profile === 'image_subtitle' ||
+                p.profileExtraData?.subtitle?.burnIn || p.forceFontName)) {
+                errors.push('Translation requires a clean video branch without subtitle burn-in');
             }
             if (profile === ImageSubtitleProfile.profileName && seenRoles.has('subtitle')) {
                 errors.push(
@@ -280,13 +332,29 @@ export function compilePlanToActionMap(nodes: PlannedNode[]): CompilePlanResult 
                 } else {
                     inDegree.set(node.id, (inDegree.get(node.id) || 0) + 1);
                     downstreamRefs.get(upNode.id)!.push(node.id);
-                    if (upNode.type !== 'convert') {
+                    const up = upNode.params as ExtractPlanParams;
+                    const isPassthrough = translation && upNode.type === 'extract' && up?.extractorId === 'File' &&
+                        up.extractFrom === 'VideoFile' && up.extractTarget === 'KeepContainer';
+                    if (upNode.type !== 'convert' && !isPassthrough) {
                         errors.push(
                             `Validate node "${node.id}" with upstream input must follow a "convert" node ` +
                             `(for passthrough validation of an already playable MP4, omit inputs on validate)`
                         );
                     }
                 }
+            } else if (translation) {
+                errors.push('A translation join requires a video input');
+            }
+        }
+    }
+
+    if (translation) {
+        // The join is a scheduling edge, never a data input to ffprobe.
+        downstreamRefs.get(translator.id).push(validator.id);
+        inDegree.set(validator.id, inDegree.get(validator.id) + 1);
+        for (const [id, children] of downstreamRefs) {
+            if (children.length !== (id === validator.id ? 0 : 1)) {
+                errors.push(`Translation node "${id}" must have exactly one child unless it is the final validator`);
             }
         }
     }
@@ -348,17 +416,33 @@ export function compilePlanToActionMap(nodes: PlannedNode[]): CompilePlanResult 
             }
             act.inputBindings = {};
             for (const inp of node.inputs || []) {
-                act.inputBindings[inp.role] = inp.fromNodeId;
+                act.inputBindings[inp.role as ConvertInputRole] = inp.fromNodeId;
             }
             if (node.outputArtifact) {
                 act.outputArtifact = { ...node.outputArtifact };
             }
             actionMap[act.id] = act;
+        } else if (node.type === 'translate_subtitle') {
+            const act = new TranslateSubtitleAction();
+            act.id = node.id;
+            act.inputBindings = Object.fromEntries(node.inputs.map(i => [i.role, i.fromNodeId])) as TranslateSubtitleAction['inputBindings'];
+            act.durationMs = translation.durationMs;
+            act.audioTrack = translation.audio;
+            act.outputArtifact = {
+                kind: 'subtitle', origin: 'ai', clientPlayable: true,
+                format: translation.config.translationFormat || 'vtt',
+                language: translationLanguage(translation.config.targetSubtitleLanguage),
+                model: translation.model
+            };
+            actionMap[act.id] = act;
         } else if (node.type === 'validate') {
             const p = (node.params || {}) as ValidatePlanParams;
             const act = new ValidateAction();
             act.id = node.id;
-            act.requireStreamable = p.requireStreamable ?? true;
+            act.requireStreamable = translation ? true : p.requireStreamable ?? true;
+            if (node.inputs?.length) {
+                act.inputBindings = { video: node.inputs[0].fromNodeId };
+            }
             if (node.outputArtifact) {
                 act.outputArtifact = { ...node.outputArtifact };
             }
@@ -376,6 +460,21 @@ export function compilePlanToActionMap(nodes: PlannedNode[]): CompilePlanResult 
                 upAct.downstreamIds.push(downAct.id);
             }
         }
+    }
+    if (translation) {
+        const act = actionMap[translator.id] as TranslateSubtitleAction;
+        act.downstreamIds = [validator.id];
+        actionMap[validator.id].upstreamActionIds.push(act.id);
+        actionMap[validator.id].outputArtifact = { kind: 'video', format: 'mp4', clientPlayable: true };
+        for (const [role, spec] of translationInputs(translation)) {
+            const extraction = actionMap[act.inputBindings[role]] as ExtractAction;
+            extraction.extraData = spec.extraData;
+            extraction.outputExtname = spec.outputExtname;
+        }
+        const { source } = translation;
+        actionMap[act.inputBindings.subtitle].outputArtifact = {
+            kind: 'subtitle', origin: 'source', clientPlayable: false, format: source.format, language: source.language
+        };
     }
 
     // Enforce post-Validate downstream of every Convert node
@@ -401,6 +500,7 @@ export function compilePlanToActionMap(nodes: PlannedNode[]): CompilePlanResult 
             valAct.id = autoId;
             valAct.requireStreamable = true;
             valAct.upstreamActionIds = [convAct.id];
+            valAct.inputBindings = { video: convAct.id };
             valAct.downstreamIds = [];
             valAct.outputArtifact = {
                 ...(convAct.outputArtifact || {}),
@@ -519,4 +619,67 @@ export function compilePlanToActionMap(nodes: PlannedNode[]): CompilePlanResult 
     }
 
     return { valid: true, actionMap, warnings };
+}
+
+export function translationInputs(plan: VerifiedTranslation): Map<PlannedNodeInput['role'], ExtractPlanParams> {
+    const inputs = new Map<PlannedNodeInput['role'], ExtractPlanParams>([['subtitle', scriptExtraction(plan.source)]]);
+    if (plan.reference) {
+        inputs.set('referenceSubtitle', scriptExtraction(plan.reference));
+    }
+    if (plan.audio) {
+        inputs.set('audio', {
+            extractorId: 'Audio', extractFrom: 'VideoFile', extractTarget: 'AudioStream',
+            outputExtname: 'mka', extraData: { ...indexSelector(plan.audio.index), alignStart: true }
+        });
+    }
+    return inputs;
+}
+
+function matchesSelectedInput(params: ExtractPlanParams, expected: ExtractPlanParams): boolean {
+    if (!params || params.extractorId !== expected.extractorId || params.extractFrom !== expected.extractFrom ||
+        params.extractTarget !== expected.extractTarget || (params.outputExtname && normalizeExt(params.outputExtname) !== expected.outputExtname)) {
+        return false;
+    }
+    const data = params.extraData || {};
+    return expected.extractFrom === 'VideoFile'
+        ? data.propertyName === 'index' && data.propertyValueRegex === expected.extraData.propertyValueRegex &&
+            (expected.extractorId !== 'Audio' || data.selectDefault === false)
+        : data.subtitleFileIndex === expected.extraData.subtitleFileIndex && data.archiveEntry === expected.extraData.archiveEntry;
+}
+
+// The model can submit just the video branch. Media inspection owns all additional roots and output settings.
+function completeTranslationGraph(nodes: PlannedNode[], plan: VerifiedTranslation): PlannedNode[] {
+    const result = nodes.slice();
+    const unique = (base: string) => {
+        let id = base;
+        let i = 1;
+        while (result.some(n => n?.id === id)) {
+            id = base + i++;
+        }
+        return id;
+    };
+    const validator = result.find(n => n?.type === 'validate');
+    const convert = result.find(n => n?.type === 'convert');
+    let video = convert || result.find(n => n?.type === 'extract' && (n.params as ExtractPlanParams)?.extractTarget === 'KeepContainer');
+    if (!result.some(n => n?.type === 'translate_subtitle')) {
+        if (validator && !validator.inputs?.length && !convert && !video) {
+            video = {
+                id: unique('video'), type: 'extract',
+                params: { extractorId: 'File', extractFrom: 'VideoFile', extractTarget: 'KeepContainer' }
+            };
+            result.push(video);
+            result[result.indexOf(validator)] = { ...validator, inputs: [{ role: 'video', fromNodeId: video.id }] };
+        }
+        const inputs: PlannedNodeInput[] = [];
+        for (const [role, params] of translationInputs(plan)) {
+            const id = unique(`translation_${role}`);
+            result.push({ id, type: 'extract', params });
+            inputs.push({ role, fromNodeId: id });
+        }
+        result.push({ id: unique('translate'), type: 'translate_subtitle', inputs });
+    }
+    if (!validator && video) {
+        result.push({ id: unique('validate'), type: 'validate', inputs: [{ role: 'video', fromNodeId: video.id }] });
+    }
+    return result;
 }

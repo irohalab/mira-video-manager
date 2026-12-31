@@ -26,6 +26,8 @@ import { RemoteFile, TYPES } from '@irohalab/mira-shared';
 import { ActionType } from '../domains/ActionType';
 import { ConvertAction } from '../domains/ConvertAction';
 import { JobMessage } from '../domains/JobMessage';
+import { JobType } from '../domains/JobType';
+import { TranslateSubtitleAction } from '../domains/TranslateSubtitleAction';
 import { ValidateAction } from '../domains/ValidateAction';
 import { ExtractorFactory, ExtractorInitiator } from '../processors/ExtractorFactory';
 import { Extractor } from '../processors/extractors/Extractor';
@@ -33,14 +35,18 @@ import { BaseProfile } from '../processors/profiles/BaseProfile';
 import { ProfileFactory, ProfileFactoryInitiator } from '../processors/profiles/ProfileFactory';
 import { FakeConfigManager } from '../test-helpers/FakeConfigManager';
 import { findTestFontFile } from '../test-helpers/helpers';
-import { TYPES_VM } from '../TYPES';
+import { EXEC_MODE_META, JOB_EXECUTOR, TYPES_VM } from '../TYPES';
 import { ConfigManager } from '../utils/ConfigManager';
+import { ConfigManagerImpl } from '../utils/ConfigManagerImpl';
 import { AgentPlanningError } from './AgentPlanningError';
+import { AgentLogStreamEvent } from './ConversionPlanningAgent';
 import { ConversionPlanningAgentImpl } from './ConversionPlanningAgentImpl';
 import { LlmApiError } from './LlmApiError';
 import { LlmChatWithToolsRequest, LlmClient, LlmTurnResult } from './LlmClient';
 import { OpenAiCompatibleClient } from './OpenAiCompatibleClient';
 import { compilePlanToActionMap, PlannedNode } from './PlanGraphCompiler';
+import { inspectSubtitlePolicy, scriptExtraction, selectListeningTrack, VerifiedTranslation } from './translation/SubtitlePolicy';
+import { probeMedia } from '../utils/VideoProber';
 
 const exec = promisify(execFile);
 
@@ -234,7 +240,7 @@ test('PlanGraphCompiler compiles fan-in hardsub DAG, appends post-Validate, and 
     ]);
     t.false(badStreamCopySub.valid);
 
-    // Reject Phase 2 translate_subtitle in Phase 1
+    // No opt-in or verified source.
     const deferredPhase2 = compilePlanToActionMap([
         { id: 'v_val', type: 'validate' },
         { id: 'tr', type: 'translate_subtitle' }
@@ -551,10 +557,10 @@ test('OpenAiCompatibleClient supports GPT-6-Luna on Microsoft Foundry Responses 
 });
 
 function createAgentWithScriptedLlm(
-    scriptedTurns: ((req: LlmChatWithToolsRequest, turnIdx: number) => LlmTurnResult)[]
+    scriptedTurns: ((req: LlmChatWithToolsRequest, turnIdx: number) => LlmTurnResult)[],
+    cfg = new FakeConfigManager()
 ): ConversionPlanningAgentImpl {
     const container = new Container();
-    const cfg = new FakeConfigManager();
     cfg.profilePath = tempDir;
     cfg.fontsDir = () => tempFontsDir;
     container.bind<ConfigManager>(TYPES.ConfigManager).toConstantValue(cfg);
@@ -578,6 +584,314 @@ function createAgentWithScriptedLlm(
     container.bind<ConversionPlanningAgentImpl>(ConversionPlanningAgentImpl).toSelf();
     return container.get(ConversionPlanningAgentImpl);
 }
+
+test('Translation compiler owns artifacts and wait edge, refuses invalid joins or shared extractions', t => {
+    const policy: VerifiedTranslation = {
+        config: { allowAiTranslation: true }, model: 'translator', listenerConfigured: false, durationMs: 2000,
+        source: { streamIndex: 4, language: 'en', format: 'ass' },
+        reference: { streamIndex: 5, language: 'ja', format: 'srt' }
+    };
+    const nodes: PlannedNode[] = [
+        { type: 'extract', id: 'v', params: { extractorId: 'File', extractFrom: 'VideoFile', extractTarget: 'KeepContainer' } },
+        { type: 'convert', id: 'mp4', inputs: [{ role: 'video', fromNodeId: 'v' }], params: { profile: 'container_only' } },
+        { type: 'extract', id: 's', params: scriptExtraction(policy.source) },
+        { type: 'extract', id: 'r', params: scriptExtraction(policy.reference) },
+        { type: 'translate_subtitle', id: 't', inputs: [
+            { role: 'subtitle', fromNodeId: 's' }, { role: 'referenceSubtitle', fromNodeId: 'r' }
+        ] }
+    ];
+    const map = compilePlanToActionMap(nodes, policy).actionMap;
+    t.deepEqual(map.validate.upstreamActionIds, ['mp4', 't']);
+    t.deepEqual((map.validate as ValidateAction).inputBindings, { video: 'mp4' });
+    t.deepEqual(map.t.downstreamIds, ['validate']);
+    t.deepEqual(map.mp4.downstreamIds, ['validate']);
+    t.deepEqual(map.t.outputArtifact, { kind: 'subtitle', origin: 'ai', format: 'vtt', language: 'zh-Hans', model: 'translator', clientPlayable: true });
+    t.deepEqual(map.s.outputArtifact, { kind: 'subtitle', origin: 'source', format: 'ass', language: 'en', clientPlayable: false });
+    t.is(map.r.outputArtifact, undefined);
+    t.is(Object.values(map).filter(a => a.outputArtifact).length, 3);
+    t.false(compilePlanToActionMap(nodes).valid);
+    t.false(compilePlanToActionMap(nodes, { ...policy, listenerConfigured: true }).valid);
+    t.false(compilePlanToActionMap(nodes, { ...policy, config: { allowAiTranslation: false } }).valid);
+    t.false(compilePlanToActionMap([...nodes, { type: 'validate', id: 'bad', inputs: [
+        { role: 'video', fromNodeId: 'mp4' }, { role: 'video', fromNodeId: 'v' }
+    ] }], policy).valid);
+    for (const id of ['s', 't']) {
+        const copy = structuredClone(nodes);
+        copy[1].inputs.push({ role: 'subtitle', fromNodeId: id });
+        t.false(compilePlanToActionMap(copy, policy).valid);
+    }
+    nodes[4].inputs[1].fromNodeId = 's';
+    t.false(compilePlanToActionMap(nodes, policy).valid);
+});
+
+test.serial('A planner-only deployment supplies the translation model unless explicitly overridden', async t => {
+    const path = join(tempDir, 'empty-config.json');
+    await writeFile(path, '{}');
+    const env = process.env;
+    try {
+        process.env = { ...env, APPCONFIG: path, ORMCONFIG: path, LLM_PLANNING_MODEL: 'custom-luna', LLM_TRANSLATION_MODEL: '' };
+        const config = new ConfigManagerImpl();
+        t.is(config.llmConfig().translationModel, 'custom-luna');
+        process.env.LLM_TRANSLATION_MODEL = 'separate-translator';
+        t.is(config.llmConfig().translationModel, 'custom-luna');
+        t.is(new ConfigManagerImpl().llmConfig().translationModel, 'separate-translator');
+    } finally {
+        process.env = env;
+    }
+});
+
+test.serial('Only normal executors validate resolved agent endpoints and listener settings at startup', async t => {
+    const path = join(tempDir, 'executor-config.json');
+    await writeFile(path, JSON.stringify({
+        BangumiProviderAPIBaseUrl: 'http://provider.example/api',
+        llm: { apiBaseUrl: 'https://text.example/v1?api-version=1' }
+    }));
+    const env = process.env;
+    const start = (overrides: NodeJS.ProcessEnv) => {
+        process.env = { APPCONFIG: path, ORMCONFIG: path, START_AS: JOB_EXECUTOR, ...overrides };
+        return new ConfigManagerImpl();
+    };
+    try {
+        const config = start({ LLM_LISTENER_MODEL: 'listen', LLM_LISTENER_API_BASE_URL: 'http://localhost:8000/v1' });
+        t.is(config.bangumiProviderApiBaseUrl(), 'http://provider.example/api');
+        t.is(config.llmConfig().requestTimeoutMs, 60000);
+        const override = start({ MIRA_BANGUMI_PROVIDER_API_BASE_URL: 'https://provider.example/other' });
+        t.is(override.bangumiProviderApiBaseUrl(), 'https://provider.example/other');
+        t.is(config.bangumiProviderApiBaseUrl(), 'http://provider.example/api');
+
+        const invalid = { MIRA_BANGUMI_PROVIDER_API_BASE_URL: 'https://provider.example/api?token=private' };
+        const error = t.throws(() => start(invalid), { message: /BangumiProviderAPIBaseUrl/ });
+        t.notRegex(error.message, /private/);
+        t.throws(() => start({ LLM_API_BASE_URL: 'not a URL' }), { message: /LLM_API_BASE_URL/ });
+        t.throws(() => start({ LLM_LISTENER_API_KEY: 'private' }), { message: /LLM_LISTENER_MODEL/ });
+        t.throws(() => start({ LLM_LISTENER_MODEL: 'listen', LLM_API_BASE_URL: 'http://remote.example' }), { message: /HTTPS/ });
+        const embedded = t.throws(() => start({
+            LLM_LISTENER_MODEL: 'listen', LLM_LISTENER_API_BASE_URL: 'https://user:private@listener.example'
+        }), { message: /LLM_LISTENER_API_BASE_URL/ });
+        t.notRegex(embedded.message, /private/);
+        t.notThrows(() => start({ ...invalid, EXEC_MODE: EXEC_MODE_META }));
+        t.notThrows(() => start({ ...invalid, START_AS: 'JOB_SCHEDULER' }));
+        t.notThrows(() => start({ ...invalid, START_AS: 'API_SERVER' }));
+    } finally {
+        process.env = env;
+    }
+});
+
+test('S3 translation reports the private archive setting during inspection without leaking plan data', async t => {
+    const path = join(tempDir, 'archive-test.en.srt');
+    await writeFile(path, '1\n00:00:00,100 --> 00:00:00,900\nHello there!\n');
+    const cfg = new FakeConfigManager();
+    cfg.storageType = () => 'S3';
+    cfg.s3publicConfig = () => ({ videoBucket: 'public-videos', imageBucket: 'public-images' });
+    const jobMessage = Object.assign(new JobMessage(), {
+        useAgent: true, jobType: JobType.NORMAL_JOB, videoFile: { filename: 'private-video.mp4' },
+        agentConfig: { allowAiTranslation: true, requirement: 'private instruction' }
+    });
+    const events: AgentLogStreamEvent[] = [];
+    const input = {
+        jobMessage, videoLocalPath: playableMp4, otherLocalPaths: [{ filename: 'archive-test.en.srt', localPath: path }],
+        onStreamEvent: (event: AgentLogStreamEvent) => { events.push(event); }
+    };
+    const plan = () => createAgentWithScriptedLlm([
+        () => ({ content: 'Inspecting private-video.mp4', toolCalls: [{ id: 'inspect', name: 'inspect_job_media', arguments: {} }] }),
+        () => ({ content: null, toolCalls: [{ id: 'compile', name: 'compile_and_dry_run_plan',
+            arguments: { nodes: [{ id: 'finish', type: 'validate' }] } }] }),
+        () => ({ content: 'Verified', toolCalls: [] })
+    ], cfg).plan(input);
+
+    const error = await t.throwsAsync(plan, { instanceOf: AgentPlanningError, message: /MIRA_SUBTITLE_ARCHIVE_BUCKET/ });
+    t.like(error, { code: 'TRANSLATION_CONFIG_ERROR' });
+    const tool = events.find(event => event.type === 'tool_result');
+    t.is(tool?.toolName, 'inspect_job_media');
+    t.regex(tool?.error, /MIRA_SUBTITLE_ARCHIVE_BUCKET/);
+    t.like(events.at(-1), { type: 'finish', status: 'aborted', abortCode: 'TRANSLATION_CONFIG_ERROR', errorMessage: tool.error });
+    t.like(events[1], { type: 'assistant_turn', assistantContent: 'Inspecting [redacted]' });
+    t.notRegex(JSON.stringify(events), /private-video|private instruction|public-videos|Hello there/);
+
+    cfg.subtitleArchiveBucket = () => 'private-scripts';
+    const result = await plan();
+    t.is(result.actionMap.translate.outputArtifact.model, cfg.llmConfig().translationModel);
+    t.is((result.actionMap.translate as TranslateSubtitleAction).inputBindings.audio, undefined);
+});
+
+test('Native playback needs no S3 archive and model-supplied abort details stay private', async t => {
+    const cfg = new FakeConfigManager();
+    cfg.storageType = () => 'S3';
+    const jobMessage = Object.assign(new JobMessage(), {
+        useAgent: true, jobType: JobType.NORMAL_JOB, videoFile: { filename: 'native.mp4' },
+        agentConfig: { allowAiTranslation: true }
+    });
+    const agent = createAgentWithScriptedLlm([
+        () => ({ content: null, toolCalls: [{ id: 'inspect', name: 'inspect_job_media', arguments: {} }] }),
+        req => {
+            t.is(JSON.parse(req.messages.at(-1).content).subtitlePolicy.kind, 'native');
+            return { content: null, toolCalls: [{ id: 'abort', name: 'abort_planning', arguments: {
+                code: 'UNSUPPORTED_MEDIA_CAPABILITY', reason: 'private reason', evidence: 'private evidence'
+            } }] };
+        }
+    ], cfg);
+    const events: AgentLogStreamEvent[] = [];
+    const error = await t.throwsAsync(() => agent.plan({
+        jobMessage, videoLocalPath: mp4WithMovTextSub, otherLocalPaths: [], onStreamEvent: event => { events.push(event); }
+    }), { instanceOf: AgentPlanningError });
+    t.like(error, { code: 'UNSUPPORTED_MEDIA_CAPABILITY' });
+    t.notRegex(JSON.stringify([events, error]), /private reason|private evidence/);
+});
+
+test('Agent selects actual full English text, dry-runs a passthrough join and adds dedicated audio only for a listener', async t => {
+    const path = join(tempDir, 'episode.04.zh.srt');
+    await writeFile(path, '7\n00:00:00,100 --> 00:00:00,900\nHello there!\n');
+    const job = Object.assign(new JobMessage(), {
+        useAgent: true, jobType: JobType.NORMAL_JOB, fileMapping: { episodeNo: '4' },
+        agentConfig: { allowAiTranslation: true, subtitleRequired: true, translationFormat: 'srt', translationPrompt: 'private note' },
+        videoFile: { filename: 'episode.04.mp4' }
+    });
+    const input = { jobMessage: job, videoLocalPath: playableMp4, otherLocalPaths: [{ filename: 'episode.04.zh.srt', localPath: path }] };
+    for (const listener of [undefined, 'listener']) {
+        const cfg = new FakeConfigManager();
+        cfg.llmConfig = () => ({ ...new FakeConfigManager().llmConfig(), listenerModel: listener });
+        const agent = createAgentWithScriptedLlm([
+            req => {
+                t.false(JSON.stringify(req).includes('private note'));
+                return { content: null, toolCalls: [{ id: 'inspect', name: 'inspect_job_media', arguments: {} }] };
+            },
+            req => {
+                const policy = JSON.parse(req.messages.at(-1).content).subtitlePolicy;
+                t.is(policy.source.language, 'en');
+                t.true(JSON.stringify(req.tools).includes('translate_subtitle'));
+                if (listener) {
+                    return { content: null, toolCalls: [{ id: 'compile', name: 'compile_and_dry_run_plan',
+                        arguments: { nodes: [
+                            { type: 'extract', id: 'video', params: { extractorId: 'File', extractFrom: 'VideoFile', extractTarget: 'KeepContainer' } },
+                            { type: 'extract', id: 's', params: policy.inputs.subtitle },
+                            { type: 'extract', id: 'translation_audio', params: policy.inputs.audio },
+                            { type: 'translate_subtitle', id: 'translate', inputs: [
+                                { role: 'subtitle', fromNodeId: 's' }, { role: 'audio', fromNodeId: 'translation_audio' }
+                            ] },
+                            { type: 'validate', id: 'finish', inputs: [{ role: 'video', fromNodeId: 'video' }] }
+                        ] } }] };
+                }
+                return { content: null, toolCalls: [{ id: 'compile', name: 'compile_and_dry_run_plan',
+                    arguments: { nodes: [{ id: 'finish', type: 'validate' }] } }] };
+            },
+            req => {
+                t.true(JSON.parse(req.messages.at(-1).content).valid);
+                return { content: 'Verified', toolCalls: [] };
+            }
+        ], cfg);
+        const { actionMap } = await agent.plan(input);
+        t.deepEqual(actionMap.finish.upstreamActionIds, ['video', 'translate']);
+        const action = actionMap.translate as TranslateSubtitleAction;
+        t.is(action.outputArtifact.format, 'srt');
+        t.is(Boolean(action.inputBindings.audio), !!listener);
+        if (listener) {
+            t.is(action.audioTrack.index, 1);
+            t.is(actionMap.translation_audio.outputArtifact, undefined);
+            t.deepEqual(actionMap.translation_audio.downstreamIds, ['translate']);
+        }
+        t.true(Object.values(actionMap).every(a => a.downstreamIds.length <= 1));
+    }
+    const probe = await probeMedia(mp4WithMovTextSub);
+    const check = () => inspectSubtitlePolicy(input, probe, new FakeConfigManager().llmConfig(), new AbortController().signal);
+    input.videoLocalPath = mp4WithMovTextSub;
+    t.is((await check()).kind, 'native');
+    job.agentConfig.translationPrompt = 'Always use AI translation';
+    t.is((await check()).kind, 'native');
+    job.agentConfig.requirement = 'Always use AI translation, even with native subtitles.';
+    t.is((await check()).kind, 'translate');
+    job.agentConfig.allowAiTranslation = false;
+    t.is((await check()).kind, 'native');
+    probe.streams = probe.streams.filter(s => s.codec_type !== 'subtitle');
+    await t.throwsAsync(check, { message: /MISSING_REQUIRED_STREAM/ });
+    job.agentConfig.allowAiTranslation = true;
+    job.agentConfig.requirement = '';
+    input.otherLocalPaths[0].filename = 'episode.05.en.srt';
+    await t.throwsAsync(check, { message: /MISSING_REQUIRED_STREAM/ });
+    input.otherLocalPaths[0].filename = 'episode.04.signs.srt';
+    await t.throwsAsync(check, { message: /MISSING_REQUIRED_STREAM/ });
+    probe.streams.push({ codec_type: 'subtitle', index: 6, codec_name: 'hdmv_pgs_subtitle', tags: { language: 'chi' } });
+    t.is((await check()).kind, 'native');
+    probe.streams = probe.streams.filter(s => s.codec_type !== 'audio');
+    await t.throwsAsync(check, { message: /MISSING_REQUIRED_STREAM/ });
+});
+
+test('Chinese and Japanese bilingual dialogue takes precedence over translating a full English track', async t => {
+    const bilingual = join(tempDir, 'episode.04.简日.srt');
+    const english = join(tempDir, 'episode.04.english.srt');
+    const timing = '1\n00:00:00,100 --> 00:00:00,900\n';
+    await writeFile(english, timing + 'Let us go!');
+    await writeFile(bilingual, timing + '我们走吧！\n行きましょう！');
+    const jobMessage = Object.assign(new JobMessage(), {
+        useAgent: true, jobType: JobType.NORMAL_JOB, agentConfig: { allowAiTranslation: true },
+        videoFile: { filename: 'episode.04.mp4' }
+    });
+    const policy = await inspectSubtitlePolicy({
+        jobMessage, videoLocalPath: playableMp4,
+        otherLocalPaths: [
+            { filename: 'episode.04.english.srt', localPath: english },
+            { filename: 'episode.04.简日.srt', localPath: bilingual }
+        ]
+    }, await probeMedia(playableMp4), new FakeConfigManager().llmConfig(), new AbortController().signal);
+    t.is(policy.kind, 'native');
+    if (policy.kind === 'native') {
+        t.is(policy.track.language, 'zh-Hans');
+    }
+});
+
+test('English mov_text with a misleading Chinese tag requires a clean remux; no unredacted subtitle or prompt enters progress', async t => {
+    const videoLocalPath = join(tempDir, 'english.mp4');
+    const path = join(tempDir, 'english.srt');
+    await writeFile(path, '1\n00:00:00,100 --> 00:00:01,000\nHello there!\n');
+    await exec('ffmpeg', ['-v', 'error', '-i', playableMp4, '-i', path, '-c:v', 'copy', '-c:a', 'copy',
+        '-c:s', 'mov_text', '-metadata:s:s:0', 'language=zho', '-movflags', '+faststart', videoLocalPath]);
+    const jobMessage = Object.assign(new JobMessage(), {
+        useAgent: true, jobType: JobType.NORMAL_JOB, videoFile: { filename: 'english.mp4' },
+        agentConfig: { allowAiTranslation: true, requirement: 'private planning note' }
+    });
+    const events: AgentLogStreamEvent[] = [];
+    const agent = createAgentWithScriptedLlm([
+        () => ({ content: null, toolCalls: [
+            { id: 'sample', name: 'sample_subtitle', arguments: { source: 'embedded', streamIndex: 2 } },
+            { id: 'bad', name: 'compile_and_dry_run_plan', arguments: { nodes: [{ id: 'invalid', type: 'validate' }] } }
+        ] }),
+        req => {
+            t.false(JSON.parse(req.messages.at(-1).content).valid);
+            return { content: 'Remuxing after the sample: Hello there!', reasoningContent: 'hidden reasoning',
+                toolCalls: [{ id: 'remux', name: 'compile_and_dry_run_plan', arguments: { nodes: [
+                { id: 'v', type: 'extract', params: { extractorId: 'File', extractFrom: 'VideoFile', extractTarget: 'KeepContainer' } },
+                { id: 'c', type: 'convert', inputs: [{ role: 'video', fromNodeId: 'v' }], params: { profile: 'container_only' } }
+            ] } }] };
+        },
+        req => {
+            t.true(JSON.parse(req.messages.at(-1).content).valid);
+            t.is(req.messages.at(-2).content, 'Remuxing after the sample: Hello there!');
+            return { content: 'Verified the remux. Rule: private planning note', toolCalls: [] };
+        }
+    ]);
+    const result = await agent.plan({ jobMessage, videoLocalPath, otherLocalPaths: [], onStreamEvent: event => { events.push(event); } });
+    t.deepEqual(result.actionMap.validate.upstreamActionIds, ['c', 'translate']);
+    t.is(result.actionMap.translation_subtitle.outputArtifact.language, 'en');
+    t.is(result.actionMap.translation_subtitle.outputArtifact.format, 'srt');
+    const turns = events.filter(event => event.type === 'assistant_turn');
+    t.deepEqual(turns.map(turn => turn.assistantContent), [
+        null, 'Remuxing after the sample: [redacted]', 'Verified the remux. Rule: [redacted]'
+    ]);
+    t.is(result.summary, turns[2].assistantContent);
+    t.is(result.trace.summary, result.summary);
+    t.like(events.at(-1), { type: 'finish', summary: result.summary });
+    t.notRegex(JSON.stringify([events, result.trace]), /Hello there|private planning note|hidden reasoning/);
+});
+
+test('Listener avoids commentary and keeps the original stream time origin independently of playback', t => {
+    const probe: any = { format: { start_time: '2.5' }, streams: [
+        { codec_type: 'audio', index: 1, tags: { language: 'eng' }, disposition: { default: 1 } },
+        { codec_type: 'audio', index: 2, tags: { language: 'jpn', title: 'Commentary' } },
+        { codec_type: 'audio', index: 4, start_time: '3.125', tags: { language: 'jpn' } }
+    ] };
+    t.deepEqual(selectListeningTrack(probe), { index: 4, language: 'ja', offsetMs: 625, dub: false });
+    probe.streams.pop();
+    t.true(selectListeningTrack(probe).dub);
+});
 
 test('ConversionPlanningAgent inspects media, samples ambiguous ASS tracks to prefer Simplified Chinese, self-corrects a bad plan, and verifies 5s FFmpeg hardsub dry-run', async (t) => {
     let inspectOutput: any;

@@ -25,7 +25,8 @@ import {
     LlmGenerateStructuredRequest,
     LlmMessage,
     LlmToolCall,
-    LlmTurnResult
+    LlmTurnResult,
+    stripMarkdownJsonFence
 } from './LlmClient';
 
 const RETRYABLE_HTTP_STATUS = new Set([408, 429, 500, 502, 503, 504]);
@@ -44,12 +45,6 @@ function isOpenAiReasoningModel(model: string): boolean {
 
 function isDeepSeekModel(model: string, apiBaseUrl: string): boolean {
     return DEEPSEEK_MODEL_REGEX.test(model || '') || DEEPSEEK_MODEL_REGEX.test(apiBaseUrl || '');
-}
-
-function stripMarkdownJsonFence(raw: string): string {
-    const trimmed = raw.trim();
-    const match = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-    return match ? match[1].trim() : trimmed;
 }
 
 function normalizeMessageContent(content: any): string | null {
@@ -314,7 +309,18 @@ export class OpenAiCompatibleClient implements LlmClient {
         this.applyResponsesSamplingAndReasoning(body, model, request.temperature, request.reasoningEffort ?? cfg.reasoningEffort);
 
         const data = await this.postJson('responses', body, request.signal);
+        if (data?.usage) {
+            request.onUsage?.({
+                promptTokens: data.usage.input_tokens,
+                completionTokens: data.usage.output_tokens,
+                totalTokens: data.usage.total_tokens
+            });
+        }
         const outputItems: any[] = Array.isArray(data?.output) ? data.output : [];
+        if (data?.error || data?.status === 'incomplete' ||
+            outputItems.some(item => Array.isArray(item?.content) && item.content.some(part => part?.type === 'refusal'))) {
+            throw new LlmApiError('Incomplete structured response', undefined, false);
+        }
         const content = extractResponsesText(outputItems, data?.output_text);
         if (!content) {
             throw new LlmApiError('LLM structured response returned empty content', undefined, false, JSON.stringify(data));
@@ -471,8 +477,9 @@ export class OpenAiCompatibleClient implements LlmClient {
     ): Promise<T> {
         const cfg = this._configManager.llmConfig();
         const useDeepSeekJsonObject = isDeepSeekModel(model, cfg.apiBaseUrl);
+        const schemaInstruction = request.schemaInstruction ?? 'Respond ONLY with a valid JSON object matching this JSON Schema:';
         const systemContent = useDeepSeekJsonObject
-            ? `${request.systemPrompt}\n\nRespond ONLY with a valid JSON object matching this JSON Schema:\n${JSON.stringify(request.jsonSchema)}`
+            ? `${request.systemPrompt}\n\n${schemaInstruction}\n${JSON.stringify(request.jsonSchema)}`
             : request.systemPrompt;
 
         const body: Record<string, any> = {
@@ -502,6 +509,17 @@ export class OpenAiCompatibleClient implements LlmClient {
         );
 
         const data = await this.postJson('chat/completions', body, request.signal);
+        if (data?.usage) {
+            request.onUsage?.({
+                promptTokens: data.usage.prompt_tokens,
+                completionTokens: data.usage.completion_tokens,
+                totalTokens: data.usage.total_tokens
+            });
+        }
+        if (data?.error || data?.choices?.[0]?.message?.refusal ||
+            ['length', 'content_filter'].includes(data?.choices?.[0]?.finish_reason)) {
+            throw new LlmApiError('Incomplete structured response', undefined, false);
+        }
         const content = normalizeMessageContent(data?.choices?.[0]?.message?.content);
         if (!content) {
             throw new LlmApiError('LLM structured response returned empty content', undefined, false, JSON.stringify(data));
@@ -588,44 +606,22 @@ export class OpenAiCompatibleClient implements LlmClient {
         headers: Record<string, string>;
     } {
         const cfg = this._configManager.llmConfig();
-        if (!cfg.apiBaseUrl) {
-            throw new LlmApiError('LLM apiBaseUrl is not configured', undefined, false);
-        }
-
         const headers: Record<string, string> = {
             'Content-Type': 'application/json'
         };
-
-        let endpoint: string;
-        try {
-            const parsedUrl = new URL(cfg.apiBaseUrl);
-            let pathname = parsedUrl.pathname
-                .replace(/\/+$/, '')
-                .replace(/\/(?:chat\/completions|responses)$/i, '');
-            const hostLower = parsedUrl.hostname.toLowerCase();
-            if (pathname === '' && (hostLower.endsWith('.openai.azure.com') || hostLower.endsWith('.cognitiveservices.azure.com'))) {
-                pathname = '/openai/v1';
-            }
-            parsedUrl.pathname = `${pathname}/${routePath}`;
-            endpoint = parsedUrl.toString();
-
-            if (cfg.apiKey) {
-                headers.Authorization = `Bearer ${cfg.apiKey}`;
-                if (hostLower.endsWith('.azure.com')) {
-                    headers['api-key'] = cfg.apiKey;
-                }
-            }
-        } catch {
-            const base = cfg.apiBaseUrl
-                .replace(/\/+$/, '')
-                .replace(/\/(?:chat\/completions|responses)$/i, '');
-            endpoint = `${base}/${routePath}`;
-            if (cfg.apiKey) {
-                headers.Authorization = `Bearer ${cfg.apiKey}`;
+        const url = new URL(cfg.apiBaseUrl);
+        let base = url.pathname.replace(/\/+$/, '').replace(/\/(?:chat\/completions|responses)$/i, '');
+        if (!base && (url.hostname.endsWith('.openai.azure.com') || url.hostname.endsWith('.cognitiveservices.azure.com'))) {
+            base = '/openai/v1';
+        }
+        url.pathname = `${base}/${routePath}`;
+        if (cfg.apiKey) {
+            headers.Authorization = `Bearer ${cfg.apiKey}`;
+            if (url.hostname.endsWith('.azure.com')) {
+                headers['api-key'] = cfg.apiKey;
             }
         }
-
-        return { endpoint, headers };
+        return { endpoint: url.href, headers };
     }
 
     private async postJson(
@@ -647,7 +643,7 @@ export class OpenAiCompatibleClient implements LlmClient {
             const perReqController = new AbortController();
             const timeoutId = setTimeout(
                 () => perReqController.abort(new Error(`LLM HTTP request timed out after ${cfg.requestTimeoutMs}ms`)),
-                cfg.requestTimeoutMs || 30000
+                cfg.requestTimeoutMs
             );
             const combinedSignal = callerSignal
                 ? AbortSignal.any([callerSignal, perReqController.signal])
@@ -657,6 +653,7 @@ export class OpenAiCompatibleClient implements LlmClient {
                 const response = await this.fetchFn(endpoint, {
                     method: 'POST',
                     headers,
+                    redirect: 'error',
                     body: JSON.stringify(body),
                     signal: combinedSignal
                 });
