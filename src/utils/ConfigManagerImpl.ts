@@ -23,7 +23,8 @@ import { mkdir, readFile, stat, writeFile } from 'fs/promises';
 import { injectable } from 'inversify';
 import { readFileSync } from 'fs';
 import { load as loadYaml } from 'js-yaml';
-import { LlmConfig, LlmReasoningEffort, LlmWireApi, s3PublicConfig, WebServerConfig } from "../TYPES";
+import { EXEC_MODE_META, JOB_EXECUTOR, LlmConfig, LlmReasoningEffort, LlmWireApi, s3PublicConfig, WebServerConfig } from '../TYPES';
+import { TranslationConfigError } from '../domains/TranslationConfigError';
 import { MikroORMOptions, NamingStrategy } from '@mikro-orm/core';
 import { PostgreSqlDriver, SqlEntityManager } from '@mikro-orm/postgresql';
 import { MiraNamingStrategy, ORMConfig } from '@irohalab/mira-shared';
@@ -75,11 +76,19 @@ const PROJECT_ROOT_PATTERN = /\${project_root}/;
 export class ConfigManagerImpl implements ConfigManager {
     private readonly _ormConfig: ORMConfig;
     private readonly _config: AppConfg;
+    private readonly _llmConfig: LlmConfig;
+    private readonly _providerBaseUrl?: string;
+
     constructor() {
         const ormConfigPath = process.env.ORMCONFIG || resolve(__dirname, '../../ormconfig.json');
         const appConfigPath = process.env.APPCONFIG || resolve(__dirname, '../../config.yml');
         this._ormConfig = JSON.parse(readFileSync(ormConfigPath, { encoding: 'utf-8' }));
         this._config = loadYaml(readFileSync(appConfigPath, { encoding: 'utf-8'})) as AppConfg;
+        this._llmConfig = Object.freeze(this.loadLlmConfig());
+        this._providerBaseUrl = process.env.MIRA_BANGUMI_PROVIDER_API_BASE_URL || this._config.BangumiProviderAPIBaseUrl;
+        if (process.env.START_AS === JOB_EXECUTOR && process.env.EXEC_MODE !== EXEC_MODE_META) {
+            this.validateAgentConfig();
+        }
     }
 
     public storageType(): 'S3' | 'Filesystem' {
@@ -99,7 +108,7 @@ export class ConfigManagerImpl implements ConfigManager {
     }
 
     public bangumiProviderApiBaseUrl(): string | undefined {
-        return process.env.MIRA_BANGUMI_PROVIDER_API_BASE_URL || this._config.BangumiProviderAPIBaseUrl;
+        return this._providerBaseUrl;
     }
 
     public amqpServerUrl(): string {
@@ -284,6 +293,10 @@ export class ConfigManagerImpl implements ConfigManager {
     }
 
     public llmConfig(): LlmConfig {
+        return this._llmConfig;
+    }
+
+    private loadLlmConfig(): LlmConfig {
         const raw = this._config.llm || {};
         const planningModel = process.env.LLM_PLANNING_MODEL || raw.planningModel || 'gpt-6-luna';
         const wireApi = (process.env.LLM_WIRE_API || raw.wireApi || 'auto') as LlmWireApi;
@@ -305,9 +318,46 @@ export class ConfigManagerImpl implements ConfigManager {
             planningTimeoutMs: raw.planningTimeoutMs ?? 60000,
             maxPlanningTurns: raw.maxPlanningTurns ?? 6,
             maxDryRunFailures: raw.maxDryRunFailures ?? 3,
-            requestTimeoutMs: raw.requestTimeoutMs ?? 30000,
+            requestTimeoutMs: raw.requestTimeoutMs ?? 60000,
             maxRetries: raw.maxRetries ?? 2,
             agentExtraJobProcessMinutes: raw.agentExtraJobProcessMinutes ?? 15
         };
     }
+
+    private validateAgentConfig(): void {
+        if (this._providerBaseUrl) {
+            const provider = apiBaseUrl(this._providerBaseUrl, 'BangumiProviderAPIBaseUrl / MIRA_BANGUMI_PROVIDER_API_BASE_URL');
+            if (provider.search || provider.hash) {
+                throw new Error('BangumiProviderAPIBaseUrl must not include a query or fragment.');
+            }
+        }
+
+        const llm = this._llmConfig;
+        const text = apiBaseUrl(llm.apiBaseUrl, 'llm.apiBaseUrl / LLM_API_BASE_URL');
+        if (!Number.isSafeInteger(llm.requestTimeoutMs) || llm.requestTimeoutMs <= 0) {
+            throw new Error('llm.requestTimeoutMs must be a positive integer in milliseconds.');
+        }
+        if (typeof llm.translationModel !== 'string' || !llm.translationModel.trim()) {
+            throw new TranslationConfigError('translationModel');
+        }
+        if (!llm.listenerModel && !llm.listenerApiBaseUrl && !llm.listenerApiKey) {
+            return;
+        }
+        if (typeof llm.listenerModel !== 'string' || !llm.listenerModel.trim()) {
+            throw new TranslationConfigError('listenerModel');
+        }
+        const listener = llm.listenerApiBaseUrl
+            ? apiBaseUrl(llm.listenerApiBaseUrl, 'llm.listenerApiBaseUrl / LLM_LISTENER_API_BASE_URL') : text;
+        if (listener.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(listener.hostname)) {
+            throw new Error('The listener requires HTTPS except on loopback. Check LLM_LISTENER_API_BASE_URL or the shared LLM_API_BASE_URL.');
+        }
+    }
+}
+
+function apiBaseUrl(value: string, setting: string): URL {
+    const url = typeof value === 'string' && URL.parse(value);
+    if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+        throw new Error(`Invalid ${setting}: use an absolute HTTP(S) URL without embedded credentials.`);
+    }
+    return url;
 }

@@ -69,10 +69,10 @@ async function translate(task: TranslationWork, source: ReturnType<typeof parseT
     const translator = new EpisodeTranslator({
         source, reference, durationMs: task.durationMs, audioTrack: task.audioTrack,
         model: task.model, language: task.language, prompt: task.prompt, checkpoint: state, save,
-        generate: input => request({ type: 'generate', args: [input] }),
-        reply: line => request({ type: 'reply', args: [line] }),
-        compare: (window, refs, names) => request({ type: 'compare', args: [window, refs, names] }),
-        progress: message => send({ type: 'progress', args: [message] })
+        generate: input => request({type: 'generate', args: [input]}),
+        reply: line => request({type: 'reply', args: [line]}),
+        compare: (window, refs, names) => request({type: 'compare', args: [window, refs, names]}),
+        progress: message => send({type: 'progress', args: [message]})
     });
     return translator.translate();
 }

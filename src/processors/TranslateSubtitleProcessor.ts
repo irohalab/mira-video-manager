@@ -44,7 +44,7 @@ import { ConfigManager } from '../utils/ConfigManager';
 import { LOG_END_FLAG, translatorLogPath } from '../utils/Logger';
 import { VideoProcessor } from './VideoProcessor';
 
-const PROMPT_VERSION = 4;
+const PROMPT_VERSION = 5;
 
 @injectable()
 export class TranslateSubtitleProcessor implements VideoProcessor {
@@ -65,8 +65,8 @@ export class TranslateSubtitleProcessor implements VideoProcessor {
 
     public async prepare(job: JobMessage, vertex: Vertex): Promise<void> {
         const action = vertex.action as TranslateSubtitleAction;
-        const { translationModel, listenerModel, listenerApiBaseUrl, listenerApiKey } = this.config.llmConfig();
-        if (!allowsTranslation(job) || job.jobId !== vertex.jobId || !translationModel?.trim() ||
+        const { translationModel, listenerModel } = this.config.llmConfig();
+        if (!allowsTranslation(job) || job.jobId !== vertex.jobId ||
             !job.bangumiId || action.outputArtifact?.origin !== 'ai' ||
             action.outputArtifact.format !== (job.agentConfig.translationFormat || 'vtt') ||
             action.outputArtifact.language !== translationLanguage(job.agentConfig.targetSubtitleLanguage)) {
@@ -76,8 +76,7 @@ export class TranslateSubtitleProcessor implements VideoProcessor {
             S3Service.archiveBucket(this.config);
         }
         const bindings = action.inputBindings;
-        if (!!bindings.audio !== !!listenerModel?.trim() || !!bindings.audio !== !!action.audioTrack ||
-            (!bindings.audio && (listenerApiKey || listenerApiBaseUrl || listenerModel))) {
+        if (!!bindings.audio !== !!listenerModel || !!bindings.audio !== !!action.audioTrack) {
             throw new Error('Listener configuration does not match the verified translation plan');
         }
         const vertices = await this.database.getVertexRepository().getVertexMap(job.jobId);
@@ -162,7 +161,7 @@ export class TranslateSubtitleProcessor implements VideoProcessor {
                 },
                 save: bytes => atomicWrite(path, bytes, signal),
                 compare: (window, reference, names) => compareWindow(this.listener, this.audio.outputPath, window,
-                    action.audioTrack, reference, names, signal, onUsage),
+                    action.audioTrack, reference, names, signal, onUsage, this.log, reply),
                 generate: async request => {
                     const timeout = AbortSignal.any([signal, AbortSignal.timeout(120000)]);
                     try {

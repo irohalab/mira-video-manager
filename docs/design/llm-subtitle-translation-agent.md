@@ -8,10 +8,10 @@ See [component contracts and UI flows](#7-component-contracts-and-ui-flows)
 for the changes outside the executor.
 
 The common case is a Japanese episode with a complete English subtitle track
-and no Chinese subtitles. **The English track determines which cues exist and
-when they appear. It is not necessarily the best evidence of what was said.**
-Read the episode before translating it, check the original dialogue when an
-audio model is configured, and review the Chinese script as a whole.
+and no Chinese subtitles. **The English track is the primary translation
+source and determines which cues exist and when they appear.** Even accurate
+localizations can lose nuance. An optional listener supplies details from the
+original dialogue for the translator to consider during drafting and review.
 
 For example, suppose two English cues both say "Haruka, wait!" The cast list
 identifies Haruka as 水野春香. Early in the episode a classmate says
@@ -248,15 +248,16 @@ votes. Corrections apply to subsequent runs, not silently to published files.
    scene. Split oversized scenes at cue boundaries with read-only neighbors.
    Keep nearby non-dialogue cues for context; do not mistake a sign for speech.
 
-## 5. Listening is calibration, not transcription
+## 5. Audio is a reference, not a validator
 
 **Audio is required; the listener is optional.** A valid input video has at
 least one audio stream. Reject a missing stream during media inspection and
 planning; the video dry-run and runtime validation also reject output without
 audio. This is not a translator fallback. With no listener configured, omit
 `A1` and use text only. With one audio model configured independently of
-`llm.translationModel`, **check every dialogue scene**. A misconfigured or
-unavailable model never silently disables listening.
+`llm.translationModel`, **listen to every dialogue scene**. Normal executors
+validate endpoint configuration and listener settings at startup. A provider
+failure never silently disables listening.
 
 ### One local extraction, multiple model requests
 
@@ -275,14 +276,14 @@ unavailable model never silently disables listening.
    padding overlaps. Keep the window's video start time and send cue times
    relative to the clip. Do not send one continuous recording from the
    first timestamp to the last or make a request per line.
-3. **Compare, don't transcribe.** Each independent request contains a short
-   repeated instruction, the audio clip, its timed English cues, relevant
-   names and any aligned Japanese text. For example: “请按时间对照音频，逐条
-   核对对白。指出语义、否定含义、称呼、语体或语气的差异。听不清时标为
-   unclear。” The model accepts audio and text
-   together and returns structured observations. No full Japanese transcript,
-   new cues, retiming or Chinese draft is needed. The text translator uses
-   the observations alongside the English script.
+3. **Supply linguistic context.** Each independent request includes the
+   clip, timed source cues, relevant names and any aligned Japanese text.
+   Ask for details that help translation: changes in honorifics or register,
+   implicit meaning, negation, cultural references, wordplay, sarcasm or
+   hesitation. Do not grade the subtitles, flag ordinary paraphrases,
+   transcribe dialogue, translate lines or change timing. If speech is
+   indistinct or cannot be matched confidently, omit the note rather than
+   guessing.
 
 The [audio comparison client](../../src/agent/translation/AudioComparison.ts)
 works alongside the text-only
@@ -294,23 +295,28 @@ Example response for one window:
 
 ```json
 {
-  "windowId": "w03",
-  "checkedIds": ["c041", "c042", "c043"],
+  "windowId": "w3",
+  "checkedIds": ["c41", "c42", "c43"],
   "observations": [
-    {"id": "c041", "kind": "address", "detail": "说话人用姓氏加「さん」称呼对方，说的是「水野さん」，不是「春香」。"},
-    {"id": "c043", "kind": "unclear", "detail": "两个人同时说话，无法确定在对谁说。"}
+    {"id": "c41", "kind": "address", "detail": "说话人用姓氏加「さん」称呼对方。"}
   ]
 }
 ```
 
-Validate the window and exact set of assigned dialogue IDs, with no duplicates
-or foreign observations. Record coverage by scene, including scenes with no
-differences. An honest `unclear` after listening is valid evidence of ambiguity;
-it is not permission to invent a correction. An empty clip, missing IDs,
-refusal, invalid response or failed request is **not** a check. Retry only
-the affected window within a bounded attempt count, then fail the vertex if
-coverage is incomplete. Reject a systematic audio/script mismatch
-instead of letting the model shift timestamps or explain away an unrelated cut.
+`checkedIds` records **coverage, not agreement**. It must contain every
+assigned dialogue ID exactly once. `observations` may be empty for an entire
+window. Each note must refer to a distinct assigned ID. A specific ambiguity
+can be marked `unclear`; it is not evidence for a correction. Discard any
+legacy `mismatch` verdicts after validating their structure and IDs, before
+saving notes or sending them to the translator. Differences between speech
+and subtitles never trigger a second listen or veto translation.
+
+Like the text client, the listener accepts plain JSON or a single Markdown
+code block with an optional `json` label. Remove only the enclosing fence
+before parsing. The same coverage and observation checks apply in both cases.
+An empty clip, missing IDs, refusal, invalid response or failed request is
+not valid coverage. Retry only the affected window, up to three attempts
+total, then fail the vertex if coverage is still incomplete.
 
 ## 6. Draft, review and publish
 
@@ -321,17 +327,18 @@ dialogue, series instructions and rule notes unchanged.
 
 **Draft by scene.** Use `llm.translationModel` and structured text output.
 Supply the relevant guide entries, episode and scene notes, adjacent source
-lines, prior translated boundary lines, and listener observations. Translate
-the conversation naturally in the target language, preserving intent across split sentences.
-Return only `{id, text}` for the writable IDs. An aligned original line can
-correct a lossy English paraphrase. When evidence is weak, stay close to the
-source and use neutral phrasing rather than guessing a subject, relationship
-or name. Do not insert uncaptioned speech or copy notes into the subtitles.
+lines, prior translated boundary lines, and any listener notes. The translator
+decides which notes fit the context. Where audio is absent, uncertain or
+conflicts with reliable text, use the text. Translate naturally across split
+sentences without guessing a subject, relationship or name. Return only
+`{id, text}` for writable IDs. Do not insert uncaptioned speech or copy notes
+into the subtitles.
 
 **Review the assembled episode.** Give a fresh review pass the source/target
 pairs and evidence, not just the draft. Check omissions, reversals, numbers,
 speaker changes, recurring phrases, jokes, address changes, unnatural wording,
-line breaks and reading speed. Without a listener, review the text alone.
+line breaks and reading speed. Ignoring an audio suggestion is not itself
+an error. Without a listener, review the text alone.
 Compare recurring terms across the episode, but restrict both issue IDs and
 term citations to the current section's `pairs`, including on recheck.
 Require one issue at most per ID with a nonempty reason and correction.
@@ -494,8 +501,8 @@ If a track fails to load, notify the viewer and keep the video playing.
 
 ## 8. Resume, failure and token usage
 
-* Persist the guide snapshot, scene ownership, completed checks and accepted
-  drafts as private job checkpoints. Key them by job ID and **action ID**:
+* Persist the guide snapshot, scene ownership, listener coverage and notes,
+  and accepted drafts as private job checkpoints. Key them by job ID and **action ID**:
   [VertexManagerImpl](../../src/JobManager/VertexManagerImpl.ts) recreates
   canceled vertices with new vertex IDs. Match source and track fingerprints,
   provider IDs, guide revision, target, model and prompt versions before reuse. Invalidate
@@ -517,7 +524,9 @@ If a track fails to load, notify the viewer and keep the video playing.
 * The planner log masks verbatim echoes of private instructions, input paths
   and sampled dialogue on translation-enabled jobs. Store the translator's
   structured replies separately in `translator/<vertexId>.json` under the
-  job's log directory. Do not store requests, audio or raw provider envelopes
+  job's log directory. `listen` entries include the exact assistant text
+  before removing Markdown fences or parsing JSON, grouped by window,
+  cue range and attempt. Do not store requests, audio or raw provider envelopes
   there. The authenticated vertex log stream checks the job, vertex and action
   type before serving replies. Delete the private transcripts on job cleanup.
 
@@ -536,13 +545,13 @@ If a track fails to load, notify the viewer and keep the video playing.
    a second video input. Test missing audio, a non-default Japanese track,
    a dub, offset audio and a scene spanning windows. Require 100% dialogue
    coverage when configured and no `A1` or listener calls otherwise. Test
-   window retries, genuine uncertainty, cancellation, resume with new vertex
-   IDs and token counts. A failed translation must not start validation,
+   window retries, empty notes, conflicting audio, cancellation, resume with
+   new vertex IDs and token counts. A failed translation must not start validation,
    publish a partial sidecar or update memory.
 3. **Measure translation quality.** On authorized episodes with trusted Chinese
    subtitles, hide that track and any derived memory from all candidates.
    Compare (A) English sliding windows, (B) the contextual text workflow,
-   and (C) the same workflow with full audio checks. Hold the text model and
+   and (C) the same workflow with audio assistance. Hold the text model and
    source cues fixed. Have bilingual reviewers judge randomized outputs against
    the original dialogue; the existing subtitles are a reference, not an
    exact-string answer key. Count major meaning errors per 100 cues, name and

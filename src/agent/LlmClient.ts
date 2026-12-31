@@ -90,3 +90,9 @@ export interface LlmClient {
     chatWithTools(request: LlmChatWithToolsRequest): Promise<LlmTurnResult>;
     generateStructured<T>(request: LlmGenerateStructuredRequest): Promise<T>;
 }
+
+export function stripMarkdownJsonFence(raw: string): string {
+    const trimmed = raw.trim();
+    const match = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+    return match ? match[1].trim() : trimmed;
+}

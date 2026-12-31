@@ -107,14 +107,23 @@ test('Context rejects foreign or ambiguous episodes and excludes specials from c
 test('Legacy jobs never use a Mira ID as a provider ID, and cancellation is not a fallback', async t => {
     const client = contextClient();
     const controller = new AbortController();
+    const logs: string[] = [];
     let calls = 0;
     client.fetchFn = async () => {
         calls++;
         controller.abort();
         throw new Error();
     };
-    const load = (input: JobMessage) => client.load(input, controller.signal, () => undefined);
+    const diagnostic = (message: string) => logs.push(message);
+    const unconfigured = new TranslationContext(new FakeConfigManager());
+    unconfigured.fetchFn = client.fetchFn;
+    t.deepEqual(await unconfigured.load(job, controller.signal, diagnostic), { episodeNo: 4 });
+    t.regex(logs[0], /BangumiProviderAPIBaseUrl/);
+    const load = (input: JobMessage) => client.load(input, controller.signal, diagnostic);
     t.deepEqual(await load({ ...job, itemId: undefined }), { episodeNo: 4 });
+    t.regex(logs[1], /itemId/);
+    t.deepEqual(await load({ ...job, itemId: '../private' }), { episodeNo: 4 });
+    t.notRegex(logs.join(' '), /private/);
     t.is(calls, 0);
     await t.throwsAsync(() => load(job), { name: 'AbortError' });
 });

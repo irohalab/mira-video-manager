@@ -17,7 +17,7 @@
 import { ListeningTrack } from '../../domains/TranslateSubtitleAction';
 import { Cue } from './TimedText';
 
-export const OBSERVATIONS = ['meaning', 'negation', 'address', 'register', 'tone', 'unclear', 'mismatch'];
+export const OBSERVATIONS = ['meaning', 'negation', 'address', 'register', 'tone', 'culture', 'wordplay', 'unclear'];
 
 export interface AudioCheck {
     windowId: string;
@@ -52,16 +52,47 @@ export function audioWindows(cues: readonly Cue[], track: ListeningTrack, durati
 }
 
 export function validCheck(check: AudioCheck, window: AudioWindow): boolean {
+    return audioCheckError(check, window) === undefined;
+}
+
+export function audioCheckError(check: AudioCheck, window: AudioWindow, kinds: readonly string[] = OBSERVATIONS): string | undefined {
+    if (check?.windowId !== window.windowId) {
+        return 'missing or mismatched windowId';
+    }
+    if (!Array.isArray(check.checkedIds)) {
+        return 'missing or invalid checkedIds';
+    }
     const ids = new Set(window.cues.map(c => c.id));
+    if (check.checkedIds.length !== ids.size) {
+        return `checkedIds coverage: expected ${ids.size}, received ${check.checkedIds.length}`;
+    }
+    if (new Set(check.checkedIds).size !== ids.size) {
+        return 'duplicate checkedIds';
+    }
+    if (!check.checkedIds.every(id => ids.has(id))) {
+        return 'unknown cue in checkedIds';
+    }
+    if (!Array.isArray(check.observations)) {
+        return 'missing or invalid observations';
+    }
+    if (Object.keys(check).length !== 3) {
+        return 'unexpected fields in audio check';
+    }
     const observed = new Set<string>();
-    return check?.windowId === window.windowId && Object.keys(check).length === 3 && Array.isArray(check.checkedIds) &&
-        check.checkedIds.length === ids.size && new Set(check.checkedIds).size === ids.size &&
-        check.checkedIds.every(id => ids.has(id)) && Array.isArray(check.observations) && check.observations.every(o => {
-            if (!ids.has(o?.id) || observed.has(o.id) || Object.keys(o).length !== 3 || !OBSERVATIONS.includes(o.kind) ||
-                typeof o.detail !== 'string' || !o.detail.trim() || o.detail.length > 400) {
-                return false;
-            }
-            observed.add(o.id);
-            return true;
-        });
+    for (const [index, o] of check.observations.entries()) {
+        if (!ids.has(o?.id) || observed.has(o.id)) {
+            return `unknown or duplicate observations[${index}].id`;
+        }
+        if (!kinds.includes(o.kind)) {
+            return `invalid observations[${index}].kind`;
+        }
+        if (typeof o.detail !== 'string' || !o.detail.trim() || o.detail.length > 400) {
+            return `invalid observations[${index}].detail`;
+        }
+        if (Object.keys(o).length !== 3) {
+            return `unexpected fields in observations[${index}]`;
+        }
+        observed.add(o.id);
+    }
+    return undefined;
 }

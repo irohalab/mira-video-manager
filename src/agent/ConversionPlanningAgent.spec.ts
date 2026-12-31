@@ -35,7 +35,7 @@ import { BaseProfile } from '../processors/profiles/BaseProfile';
 import { ProfileFactory, ProfileFactoryInitiator } from '../processors/profiles/ProfileFactory';
 import { FakeConfigManager } from '../test-helpers/FakeConfigManager';
 import { findTestFontFile } from '../test-helpers/helpers';
-import { TYPES_VM } from '../TYPES';
+import { EXEC_MODE_META, JOB_EXECUTOR, TYPES_VM } from '../TYPES';
 import { ConfigManager } from '../utils/ConfigManager';
 import { ConfigManagerImpl } from '../utils/ConfigManagerImpl';
 import { AgentPlanningError } from './AgentPlanningError';
@@ -633,7 +633,45 @@ test.serial('A planner-only deployment supplies the translation model unless exp
         const config = new ConfigManagerImpl();
         t.is(config.llmConfig().translationModel, 'custom-luna');
         process.env.LLM_TRANSLATION_MODEL = 'separate-translator';
-        t.is(config.llmConfig().translationModel, 'separate-translator');
+        t.is(config.llmConfig().translationModel, 'custom-luna');
+        t.is(new ConfigManagerImpl().llmConfig().translationModel, 'separate-translator');
+    } finally {
+        process.env = env;
+    }
+});
+
+test.serial('Only normal executors validate resolved agent endpoints and listener settings at startup', async t => {
+    const path = join(tempDir, 'executor-config.json');
+    await writeFile(path, JSON.stringify({
+        BangumiProviderAPIBaseUrl: 'http://provider.example/api',
+        llm: { apiBaseUrl: 'https://text.example/v1?api-version=1' }
+    }));
+    const env = process.env;
+    const start = (overrides: NodeJS.ProcessEnv) => {
+        process.env = { APPCONFIG: path, ORMCONFIG: path, START_AS: JOB_EXECUTOR, ...overrides };
+        return new ConfigManagerImpl();
+    };
+    try {
+        const config = start({ LLM_LISTENER_MODEL: 'listen', LLM_LISTENER_API_BASE_URL: 'http://localhost:8000/v1' });
+        t.is(config.bangumiProviderApiBaseUrl(), 'http://provider.example/api');
+        t.is(config.llmConfig().requestTimeoutMs, 60000);
+        const override = start({ MIRA_BANGUMI_PROVIDER_API_BASE_URL: 'https://provider.example/other' });
+        t.is(override.bangumiProviderApiBaseUrl(), 'https://provider.example/other');
+        t.is(config.bangumiProviderApiBaseUrl(), 'http://provider.example/api');
+
+        const invalid = { MIRA_BANGUMI_PROVIDER_API_BASE_URL: 'https://provider.example/api?token=private' };
+        const error = t.throws(() => start(invalid), { message: /BangumiProviderAPIBaseUrl/ });
+        t.notRegex(error.message, /private/);
+        t.throws(() => start({ LLM_API_BASE_URL: 'not a URL' }), { message: /LLM_API_BASE_URL/ });
+        t.throws(() => start({ LLM_LISTENER_API_KEY: 'private' }), { message: /LLM_LISTENER_MODEL/ });
+        t.throws(() => start({ LLM_LISTENER_MODEL: 'listen', LLM_API_BASE_URL: 'http://remote.example' }), { message: /HTTPS/ });
+        const embedded = t.throws(() => start({
+            LLM_LISTENER_MODEL: 'listen', LLM_LISTENER_API_BASE_URL: 'https://user:private@listener.example'
+        }), { message: /LLM_LISTENER_API_BASE_URL/ });
+        t.notRegex(embedded.message, /private/);
+        t.notThrows(() => start({ ...invalid, EXEC_MODE: EXEC_MODE_META }));
+        t.notThrows(() => start({ ...invalid, START_AS: 'JOB_SCHEDULER' }));
+        t.notThrows(() => start({ ...invalid, START_AS: 'API_SERVER' }));
     } finally {
         process.env = env;
     }

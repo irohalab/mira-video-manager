@@ -25,7 +25,7 @@ import { promisify } from 'util';
 import { LlmClient, LlmGenerateStructuredRequest } from '../agent/LlmClient';
 import { LlmApiError } from '../agent/LlmApiError';
 import { compilePlanToActionMap } from '../agent/PlanGraphCompiler';
-import { AudioComparisonClient, audioWindows, validCheck } from '../agent/translation/AudioComparison';
+import { AudioComparisonClient, audioWindows, OpenAiAudioComparisonClient, validCheck } from '../agent/translation/AudioComparison';
 import { alignReference } from '../agent/translation/EpisodeTranslator';
 import { Cue, parseScript } from '../agent/translation/TimedText';
 import { TranslationContext } from '../agent/translation/TranslationContext';
@@ -76,6 +76,15 @@ function scripted(handler: (data: any, req: LlmGenerateStructuredRequest) => any
             return await handler(JSON.parse(req.prompt), req) as T;
         }
     };
+}
+
+function listenerClient() {
+    const config = new FakeConfigManager();
+    config.llmConfig = () => ({
+        ...new FakeConfigManager().llmConfig(), listenerModel: 'listener',
+        listenerApiBaseUrl: 'https://listener.example/v1', listenerApiKey: 'listener-secret'
+    });
+    return new OpenAiAudioComparisonClient(config);
 }
 
 async function fixture(t: ExecutionContext, listener?: AudioComparisonClient) {
@@ -337,6 +346,177 @@ test('Invalid review issues still fail closed with a safe reason after one retry
     t.regex(logs.join(' '), /duplicate issue/);
     t.notRegex(logs.join(' ') + error.message, /sensitive/);
     await t.throwsAsync(() => stat(action.outputPath), { code: 'ENOENT' });
+});
+
+test('Listener failures identify the actual route, model and each attempt without exposing private data', async t => {
+    const config = new FakeConfigManager();
+    config.llmConfig = () => ({
+        ...new FakeConfigManager().llmConfig(),
+        listenerModel: 'Qwen3-Omni-30B-A3B-Instruct',
+        listenerApiBaseUrl: 'https://listener.example/?token=private-query#private-fragment'
+    });
+    const listener = new OpenAiAudioComparisonClient(config);
+    let attempts = 0;
+    listener.fetchFn = async (url, init) => {
+        t.is(new URL(String(url)).pathname, '/chat/completions');
+        t.false(new Headers(init.headers).has('Authorization'));
+        if (++attempts === 1) {
+            throw new TypeError('private network message', { cause: { code: 'ENOTFOUND', message: 'private cause' } });
+        }
+        if (attempts === 2) {
+            return Response.json({ detail: 'Not Found' }, { status: 404 });
+        }
+        return Response.json({ error: {
+            type: 'NotFoundError', code: 'model_not_found', message: 'private provider message: Alex, wait!'
+        } }, { status: 404 });
+    };
+    const { prepare, logs } = await fixture(t, listener);
+    const { processor, action } = await prepare(scripted(data => reply(data)));
+    const error = await t.throwsAsync(() => processor.process(action));
+    const failures = logs.filter(line => line.startsWith('Listener w1'));
+    t.is(attempts, 3);
+    t.is(failures.length, 3);
+    t.regex(failures[0], /attempt 1\/3.*ENOTFOUND/);
+    t.regex(failures[1], /attempt 2\/3.*HTTP 404.*\/v1/);
+    t.regex(failures[2], /attempt 3\/3.*HTTP 404.*model_not_found/);
+    for (const line of failures) {
+        t.true(line.includes('POST https://listener.example/chat/completions'));
+        t.true(line.includes('model=Qwen3-Omni-30B-A3B-Instruct'));
+        t.true(line.includes('auth=none'));
+        t.regex(line, /requestBytes=\d+/);
+    }
+    t.regex(error.message, /Listener failed w1 \(c1,c2,c3\).*HTTP 404.*model_not_found/);
+    t.notRegex(logs.join(' ') + error.stack, /private|Alex|The Watch|test note|test-key|input_audio|UklGR/);
+});
+
+test('Listener retries malformed replies and incomplete coverage inside Markdown fences', async t => {
+    const listener = listenerClient();
+    let calls = 0;
+    listener.fetchFn = async () => {
+        const content = ++calls === 1 ? 'invalid private response' : '```\n' + JSON.stringify({
+            windowId: 'w1', checkedIds: calls === 2 ? ['c1', 'c2'] : ['c1', 'c2', 'c3'], observations: []
+        }) + '\n```';
+        return Response.json({ choices: [{ finish_reason: 'stop', message: { content } }] });
+    };
+    const { prepare, logs } = await fixture(t, listener);
+    const { processor, action } = await prepare(scripted(data => {
+        if (data.stage === 'review') {
+            t.true(data.pairs.every(pair => !('audio' in pair)));
+        }
+        return reply(data);
+    }));
+    await processor.process(action);
+    const attempts = logs.filter(line => line.startsWith('Listener w1'));
+    t.is(attempts.length, 3);
+    t.regex(attempts[0], /\/v1\/chat\/completions.*auth=configured.*HTTP 200.*invalid JSON.*content/);
+    t.regex(attempts[1], /HTTP 200.*checkedIds.*expected 3.*received 2/);
+    t.regex(attempts[2], /attempt 3\/3 succeeded.*notes=0/);
+    t.notRegex(logs.join(' '), /listener-secret|invalid private response|Alex|input_audio/);
+});
+
+test('Fenced listener JSON works on the first attempt and private chat retains the original Markdown', async t => {
+    const listener = listenerClient();
+    const note = { id: 'c2', kind: 'tone', detail: 'Hesitant delivery' };
+    const check = { windowId: 'w1', checkedIds: ['c1', 'c2', 'c3'], observations: [note] };
+    const content = '  ```json\n' + JSON.stringify(check, null, 2) + '\n```  ';
+    let calls = 0;
+    listener.fetchFn = async () => {
+        calls++;
+        return Response.json({ choices: [{ finish_reason: 'stop', message: { content } }] });
+    };
+    const { prepare, logs, dir, job } = await fixture(t, listener);
+    const { processor, action } = await prepare(scripted(data => {
+        if (data.stage === 'review') {
+            t.deepEqual(data.pairs[1].audio, note);
+        }
+        return reply(data);
+    }));
+    await processor.process(action);
+    t.is(calls, 1);
+    const chat = await readFile(translatorLogPath(join(dir, 'log'), job.jobId, action.id), 'utf8');
+    const entry = chat.trim().split('\n').map(line => JSON.parse(line)).find(turn => turn.stage === 'listen');
+    t.like(entry, { attempt: 1, response: { windowId: 'w1', content } });
+    t.notRegex(logs.join(' '), /Hesitant delivery|```/);
+});
+
+test('Private listener chat preserves each unparseable answer exactly without exposing it in progress or errors', async t => {
+    const listener = listenerClient();
+    const contents = ['  ```json\n{"private":\n```  ', 'private explanation\n{}', '{"private":"unfinished'];
+    let calls = 0;
+    listener.fetchFn = async () => Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: contents[calls++], reasoning_content: 'not-for-chat' } }]
+    });
+    const { prepare, logs, dir, job } = await fixture(t, listener);
+    const { processor, action } = await prepare(scripted(data => reply(data)));
+    const error = await t.throwsAsync(() => processor.process(action), { message: /after 3 attempts.*invalid JSON/ });
+    t.notRegex(logs.join(' ') + error.stack, /private|not-for-chat|listener-secret/);
+    const raw = await readFile(translatorLogPath(join(dir, 'log'), job.jobId, action.id), 'utf8');
+    t.notRegex(raw, /not-for-chat|listener-secret|input_audio|test note|Alex, wait/);
+    const entries = raw.trim().split('\n').map(line => JSON.parse(line));
+    t.deepEqual(entries.pop(), { msg: LOG_END_FLAG });
+    const replies = entries.filter(entry => entry.stage === 'listen');
+    t.is(replies.length, contents.length);
+    for (const [index, content] of contents.entries()) {
+        t.like(replies[index], {
+            model: 'listener', range: 'c1-c3', attempt: index + 1, response: { windowId: 'w1', content }
+        });
+    }
+});
+
+test('Legacy listener verdicts cannot veto a window or displace useful notes and timed text', async t => {
+    const listener = listenerClient();
+    const note = { id: 'c2', kind: 'address', detail: '说话人用敬称。' };
+    let calls = 0;
+    listener.fetchFn = async (_url, init) => {
+        const body = JSON.parse(init.body as string);
+        t.notRegex(body.messages[0].content, /mismatch/);
+        const content = ++calls < 3 ? '{' : JSON.stringify({
+            windowId: 'w1', checkedIds: ['c1', 'c2', 'c3'],
+            observations: [
+                { id: 'c1', kind: 'mismatch', detail: 'private verdict' },
+                note,
+                { id: 'c3', kind: 'mismatch', detail: 'private verdict' }
+            ]
+        });
+        return Response.json({ choices: [{ finish_reason: 'stop', message: { content } }] });
+    };
+    const { prepare, logs } = await fixture(t, listener);
+    const source = parseScript(script, 'srt', 5000);
+    const client = scripted((data, req) => {
+        t.notRegex(req.prompt, /private verdict/);
+        for (const cue of data.writable || data.pairs || []) {
+            t.is(cue.text, source.find(c => c.id === cue.id).text);
+            t.deepEqual(cue.audio, cue.id === note.id ? note : undefined);
+        }
+        return reply(data);
+    });
+    const { processor, action } = await prepare(client);
+    const output = await processor.process(action);
+    t.deepEqual(parseScript(await readFile(output, 'utf8'), 'vtt', 5000), source.map(c => ({ ...c, text: good[c.id] })));
+    const resumed = await prepare(client);
+    await resumed.processor.process(resumed.action);
+    t.is(calls, 3);
+    t.regex(logs.join(' '), /attempt 3\/3 succeeded.*notes=1.*2 legacy verdicts ignored/);
+    t.notRegex(logs.join(' '), /private verdict|敬称|Alex/);
+});
+
+test('Listener logs a timeout but does not retry or report cancellation as another failure', async t => {
+    let calls = 0;
+    const listener: AudioComparisonClient = {
+        compare: async () => {
+            if (++calls === 1) {
+                throw new DOMException('private request details', 'TimeoutError');
+            }
+            await processor.cancel();
+            throw new Error('late provider response');
+        }
+    };
+    const { prepare, logs } = await fixture(t, listener);
+    const { processor, action } = await prepare(scripted(data => reply(data)));
+    await t.throwsAsync(() => processor.process(action), { name: 'AbortError' });
+    t.is(calls, 2);
+    t.regex(logs.join(' '), /attempt 1\/3.*timed out/);
+    t.notRegex(logs.join(' '), /attempt 2\/3|private request details|late provider response/);
 });
 
 test('Cancel discards late draft, resume reuses checked audio and earlier scene across new vertex IDs, edits invalidate it', async t => {

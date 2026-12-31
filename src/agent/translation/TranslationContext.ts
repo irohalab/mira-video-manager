@@ -66,17 +66,15 @@ export class TranslationContext {
         const order = /^\d+(?:\.\d+)?$/.test(mapped) ? Number(mapped) : undefined;
         const fallback = { episodeNo: Number.isSafeInteger(order) && order > 0 ? order : undefined };
         const baseUrl = this.config.bangumiProviderApiBaseUrl();
-        if (!baseUrl || !itemId) {
-            diagnostic('Translation context unavailable; using job guidance');
+        if (!baseUrl) {
+            diagnostic('Translation context unavailable: BangumiProviderAPIBaseUrl is not configured; using job guidance');
             return fallback;
         }
-        const url = URL.parse(baseUrl);
-        if (!url || !/^https?:$/.test(url.protocol) || url.username || url.password || url.search || url.hash ||
-            typeof itemId !== 'string' || !/^[\w-]{1,128}$/.test(itemId)) {
-            diagnostic('Invalid Bangumi provider URL or item ID; using job guidance');
+        if (typeof itemId !== 'string' || !/^[\w-]{1,128}$/.test(itemId)) {
+            diagnostic('Translation context unavailable: missing or invalid provider itemId in job; using job guidance');
             return fallback;
         }
-        const provider = new DefaultApi(new Configuration({ basePath: url.href.replace(/\/+$/, ''), fetchApi: this.fetchFn }));
+        const provider = new DefaultApi(new Configuration({ basePath: baseUrl.replace(/\/+$/, ''), fetchApi: this.fetchFn }));
         const options: RequestInit = { redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) };
         const needEpisode = !!subItemId || order !== undefined;
         const [details, relations] = await Promise.allSettled([

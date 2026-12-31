@@ -22,7 +22,6 @@ import { JobMessage } from '../../domains/JobMessage';
 import { JobType } from '../../domains/JobType';
 import { MediaProbeResult } from '../../domains/Media/MediaProbeResult';
 import { ListeningTrack, ScriptFormat } from '../../domains/TranslateSubtitleAction';
-import { TranslationConfigError } from '../../domains/TranslationConfigError';
 import { readRarSubtitle } from '../../processors/extractors/FileExtractor';
 import { LlmConfig } from '../../TYPES';
 import { MediaContainer } from '../../utils/Runtime/MediaContainer';
@@ -238,12 +237,6 @@ export async function inspectSubtitlePolicy(input: PlanningInput, probe: MediaPr
     const sources = tracks.filter(track => !priority.includes(track.language));
     const source = sources.find(s => s.language === 'en') || sources.find(s => s.language === 'ja') || sources[0];
     if (permitted && source) {
-        if (!llm.translationModel?.trim()) {
-            throw new TranslationConfigError('translationModel');
-        }
-        if (!llm.listenerModel?.trim() && (llm.listenerApiBaseUrl || llm.listenerApiKey || llm.listenerModel)) {
-            throw new TranslationConfigError('listenerModel');
-        }
         return {
             kind: 'translate',
             translation: {

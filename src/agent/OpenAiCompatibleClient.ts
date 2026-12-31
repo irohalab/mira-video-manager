@@ -25,7 +25,8 @@ import {
     LlmGenerateStructuredRequest,
     LlmMessage,
     LlmToolCall,
-    LlmTurnResult
+    LlmTurnResult,
+    stripMarkdownJsonFence
 } from './LlmClient';
 
 const RETRYABLE_HTTP_STATUS = new Set([408, 429, 500, 502, 503, 504]);
@@ -44,12 +45,6 @@ function isOpenAiReasoningModel(model: string): boolean {
 
 function isDeepSeekModel(model: string, apiBaseUrl: string): boolean {
     return DEEPSEEK_MODEL_REGEX.test(model || '') || DEEPSEEK_MODEL_REGEX.test(apiBaseUrl || '');
-}
-
-function stripMarkdownJsonFence(raw: string): string {
-    const trimmed = raw.trim();
-    const match = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-    return match ? match[1].trim() : trimmed;
 }
 
 function normalizeMessageContent(content: any): string | null {
@@ -611,44 +606,22 @@ export class OpenAiCompatibleClient implements LlmClient {
         headers: Record<string, string>;
     } {
         const cfg = this._configManager.llmConfig();
-        if (!cfg.apiBaseUrl) {
-            throw new LlmApiError('LLM apiBaseUrl is not configured', undefined, false);
-        }
-
         const headers: Record<string, string> = {
             'Content-Type': 'application/json'
         };
-
-        let endpoint: string;
-        try {
-            const parsedUrl = new URL(cfg.apiBaseUrl);
-            let pathname = parsedUrl.pathname
-                .replace(/\/+$/, '')
-                .replace(/\/(?:chat\/completions|responses)$/i, '');
-            const hostLower = parsedUrl.hostname.toLowerCase();
-            if (pathname === '' && (hostLower.endsWith('.openai.azure.com') || hostLower.endsWith('.cognitiveservices.azure.com'))) {
-                pathname = '/openai/v1';
-            }
-            parsedUrl.pathname = `${pathname}/${routePath}`;
-            endpoint = parsedUrl.toString();
-
-            if (cfg.apiKey) {
-                headers.Authorization = `Bearer ${cfg.apiKey}`;
-                if (hostLower.endsWith('.azure.com')) {
-                    headers['api-key'] = cfg.apiKey;
-                }
-            }
-        } catch {
-            const base = cfg.apiBaseUrl
-                .replace(/\/+$/, '')
-                .replace(/\/(?:chat\/completions|responses)$/i, '');
-            endpoint = `${base}/${routePath}`;
-            if (cfg.apiKey) {
-                headers.Authorization = `Bearer ${cfg.apiKey}`;
+        const url = new URL(cfg.apiBaseUrl);
+        let base = url.pathname.replace(/\/+$/, '').replace(/\/(?:chat\/completions|responses)$/i, '');
+        if (!base && (url.hostname.endsWith('.openai.azure.com') || url.hostname.endsWith('.cognitiveservices.azure.com'))) {
+            base = '/openai/v1';
+        }
+        url.pathname = `${base}/${routePath}`;
+        if (cfg.apiKey) {
+            headers.Authorization = `Bearer ${cfg.apiKey}`;
+            if (url.hostname.endsWith('.azure.com')) {
+                headers['api-key'] = cfg.apiKey;
             }
         }
-
-        return { endpoint, headers };
+        return { endpoint: url.href, headers };
     }
 
     private async postJson(
@@ -670,7 +643,7 @@ export class OpenAiCompatibleClient implements LlmClient {
             const perReqController = new AbortController();
             const timeoutId = setTimeout(
                 () => perReqController.abort(new Error(`LLM HTTP request timed out after ${cfg.requestTimeoutMs}ms`)),
-                cfg.requestTimeoutMs || 30000
+                cfg.requestTimeoutMs
             );
             const combinedSignal = callerSignal
                 ? AbortSignal.any([callerSignal, perReqController.signal])

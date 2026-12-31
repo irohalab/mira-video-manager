@@ -76,7 +76,7 @@ sequenceDiagram
 
 ### Thin Internal `LlmClient` Port
 
-Conversion planning and text translation use **multi-turn chat**, **tool calling**, and **structured JSON Schema output**. The optional [audio comparison pass](./llm-subtitle-translation-agent.md#5-listening-is-calibration-not-transcription) needs a separate audio-capable interface. Bind a narrow interface in InversifyJS rather than coupling domain logic to a vendor SDK:
+Conversion planning and text translation use **multi-turn chat**, **tool calling**, and **structured JSON Schema output**. The optional [listening pass](./llm-subtitle-translation-agent.md#5-audio-is-a-reference-not-a-validator) needs a separate audio-capable interface. Bind a narrow interface in InversifyJS rather than coupling domain logic to a vendor SDK:
 
 ```ts
 export interface LlmClient {
@@ -317,7 +317,7 @@ The Agent must **never** silently drop required tracks or loop indefinitely when
 
 2. **Hard Harness Guardrails (System-Enforced Give-Up)**:
    Even if the LLM does not call `abort_planning`, the TypeScript runner aborts planning and marks the job `UnrecoverableError` when:
-   - **Translation configuration error** (`TRANSLATION_CONFIG_ERROR`): A selected translation lacks a valid model, has incomplete listener settings, or fails the [S3 archive configuration check](../deployment.md#storage-and-playback). Only fixed configuration diagnostics survive translation log redaction.
+   - **Translation configuration error** (`TRANSLATION_CONFIG_ERROR`): A selected translation fails the [S3 archive configuration check](../deployment.md#storage-and-playback). Only fixed configuration diagnostics survive translation log redaction. Normal executors validate [model and provider settings](../deployment.md#models-and-timeouts) at startup, before planning.
    - **Dry-run retry cap exceeded**: `compile_and_dry_run_plan` fails **3 consecutive attempts** (e.g., `ffmpeg` non-zero exit or `LocalVideoValidateProcessor` playability check failure on the 5s sample).
    - **Turn / token / wall-clock budget exceeded**: Planning exceeds **6 tool turns** or **60 seconds** total wall-clock time.
    - **LLM API failure**: Upstream LLM provider returns unrecoverable errors (`4xx` auth/schema error, or `429`/`5xx` after bounded exponential backoff). *(Note: transient `429`/`5xx` can optionally requeue with a retry counter before falling back to `UnrecoverableError`.)*

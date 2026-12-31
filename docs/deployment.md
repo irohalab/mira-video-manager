@@ -47,21 +47,57 @@ subtitle files. Confirm that switching releases also switches subtitle tracks.
 
 ### Models and timeouts
 
+Normal executors read the effective model and provider settings once at
+startup. Restart the executor after changing them. Invalid API base URLs,
+embedded credentials or incomplete listener settings stop startup before
+jobs are accepted. Scheduler, API and metadata-only processes do not run
+these checks.
+
 - **Normal executor:** Planning and text translation share `LLM_API_BASE_URL`
   and `LLM_API_KEY`. Translation uses `LLM_TRANSLATION_MODEL`, then
   `llm.translationModel`, then the configured planning model
   (`LLM_PLANNING_MODEL` / `llm.planningModel`, default `gpt-6-luna`).
-  The [runtime image](../Dockerfile)
+  `llm.requestTimeoutMs` defaults to 60,000 ms per HTTP attempt. The overall
+  planning and translation-stage time limits still apply. The [runtime image](../Dockerfile)
   includes FFmpeg, ffprobe, CJK fonts and `unrar`.
-- **Optional audio comparison:** Set `LLM_LISTENER_MODEL` to check every
-  dialogue scene using short WAV clips. By default it uses the text endpoint.
+- **Optional audio reference:** Set `LLM_LISTENER_MODEL` to listen to every
+  dialogue scene using short WAV clips. The listener suggests linguistic and
+  cultural details, not corrections to the source. Differences from the
+  subtitles do not fail a job. By default it uses the text endpoint.
   For a separate OpenAI-compatible endpoint, set `LLM_LISTENER_API_BASE_URL`
-  and its own `LLM_LISTENER_API_KEY`. Leave all listener settings unset for
-  text-only translation. Once configured, incomplete checks fail the job
-  after retries rather than silently skipping audio.
+  and its own `LLM_LISTENER_API_KEY`. Both shared and separate listener
+  endpoints require HTTPS except on loopback. Leave all listener settings unset for
+  text-only translation. Once configured, incomplete dialogue coverage fails
+  the job after retries rather than silently skipping audio.
 - **Scheduler:** Set `llm.agentExtraJobProcessMinutes` to accommodate observed
   planning and translation latency. A paused job can reuse matching private
   checkpoints on resume; a rescheduled job starts fresh.
+
+### Diagnosing listener failures
+
+Open **TranslateSubtitle → Vertex Log**. Each failed attempt shows the window,
+time range, cue count, elapsed time and reason. For HTTP requests, it also
+shows the sanitized route, model, whether an API key was configured, and
+request size in bytes. A successful attempt logs the number of notes. Zero
+notes is valid: `checkedIds` records which cues the model listened to, not
+whether it had anything to add. After three failed attempts the job error
+includes the last failure. Cancellation stops retries.
+
+- For a non-Azure host, `https://host` sends `POST /chat/completions`.
+  Use `https://host/v1` if the provider expects `/v1/chat/completions`.
+  A `404` can also mean the served model ID is wrong. Check the exact ID
+  from the provider; `model_not_found` identifies a recognized model error.
+- For `401` or `403`, check listener credentials and permissions. A separate
+  listener base URL never inherits the text provider's key.
+- For `413`, compare `requestBytes` (including base64 audio) with upload
+  limits at both the proxy and provider. A `200` with invalid JSON or
+  incomplete `checkedIds` means the listener did not return a usable response.
+- In **TranslateSubtitle → AI Translator Chat Log**,
+  open the **Listen** entry for the window and attempt. The executor records
+  `choices[0].message.content` as `response.content` before parsing, including
+  malformed replies. A single Markdown code fence around the JSON is accepted
+  and remains visible in the log. This is private subtitle material, not part
+  of the progress log. The request, audio and HTTP response envelope are not saved.
 
 ### Translation logs
 
@@ -73,16 +109,18 @@ transcripts. Older jobs without recorded replies cannot be reconstructed.
 
 ### Optional Bangumi context
 
-Set `MIRA_BANGUMI_PROVIDER_API_BASE_URL` on normal executors or configure
-`BangumiProviderAPIBaseUrl` in their YAML. Use the Bangumi provider's API
-base URL, including any deployment path prefix but not `/public`. The Mira
+The repository [config.yml](../config.yml) sets `BangumiProviderAPIBaseUrl`
+to `http://box.moe:8080/api`. Set it to your deployment's provider base or
+override it with `MIRA_BANGUMI_PROVIDER_API_BASE_URL` on normal executors.
+Include any deployment path prefix but not `/public`, a query or a fragment. The Mira
 SDK reads the public item and relation endpoints without credentials.
 Executors do not need a route to the streaming platform for this lookup.
 
 Deploy the [provider ID message changes](./design/llm-subtitle-translation-agent.md#provider-ids-and-translation-context)
 in the streaming platform, Download Manager and Video Manager. Older messages
-without `itemId` still work. If the provider is not configured or unavailable,
-translation continues with the guide, mapped episode number and episode evidence.
+without `itemId` still work. The vertex log distinguishes an unconfigured
+provider from a missing or invalid job `itemId`. In either case translation
+continues with the guide, mapped episode number and episode evidence.
 
 ## Rule processing reference
 

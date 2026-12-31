@@ -67,6 +67,9 @@ fontsDir: ${project_root}/fonts
 # will deprecate once Albireo is deprecated
 albireoRPC: 'http://localhost:8080'
 
+# Public Bangumi provider API for subtitle translation context
+BangumiProviderAPIBaseUrl: http://box.moe:8080/api
+
 # S3 or Filesystem
 storage_type: 'S3'
 
@@ -109,6 +112,6 @@ llm:
   planningTimeoutMs: 60000
   maxPlanningTurns: 6
   maxDryRunFailures: 3
-  requestTimeoutMs: 30000
+  requestTimeoutMs: 60000
   maxRetries: 2
   agentExtraJobProcessMinutes: 15

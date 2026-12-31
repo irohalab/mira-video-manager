@@ -67,6 +67,7 @@ export type LlmConfig = {
     agentExtraJobProcessMinutes: number;
 };
 
+export const JOB_EXECUTOR = 'JOB_EXECUTOR';
 export const EXEC_MODE_NORMAL = 'NORMAL_MODE';
 export const EXEC_MODE_META = 'META_MODE';
 
