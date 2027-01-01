@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -709,9 +709,22 @@ test('S3 translation reports the private archive setting during inspection witho
     t.notRegex(JSON.stringify(events), /private-video|private instruction|public-videos|Hello there/);
 
     cfg.subtitleArchiveBucket = () => 'private-scripts';
+    events.length = 0;
     const result = await plan();
     t.is(result.actionMap.translate.outputArtifact.model, cfg.llmConfig().translationModel);
     t.is((result.actionMap.translate as TranslateSubtitleAction).inputBindings.audio, undefined);
+    const turns = events.filter(event => event.type === 'assistant_turn');
+    const results = events.filter(event => event.type === 'tool_result');
+    t.like(results[0].output, {
+        videoFile: { filename: '[redacted]', videoStreamCount: 1, audioStreamCount: 1 },
+        subtitlePolicy: { kind: 'translate', source: { language: 'en' } }
+    });
+    t.deepEqual(turns[1].toolCalls[0].arguments, { nodes: [{ id: 'finish', type: 'validate' }] });
+    const actionIds = results[1].output.actionIds;
+    t.true(Array.isArray(actionIds) && actionIds.includes('translate'));
+    t.deepEqual(result.trace.turns[0].toolCalls[0].output, results[0].output);
+    t.deepEqual(result.trace.turns[1].toolCalls[0].arguments, turns[1].toolCalls[0].arguments);
+    t.notRegex(JSON.stringify([events, result.trace]), /private-video|archive-test|private instruction|Hello there/);
 });
 
 test('Native playback needs no S3 archive and model-supplied abort details stay private', async t => {
@@ -735,7 +748,10 @@ test('Native playback needs no S3 archive and model-supplied abort details stay 
         jobMessage, videoLocalPath: mp4WithMovTextSub, otherLocalPaths: [], onStreamEvent: event => { events.push(event); }
     }), { instanceOf: AgentPlanningError });
     t.like(error, { code: 'UNSUPPORTED_MEDIA_CAPABILITY' });
-    t.notRegex(JSON.stringify([events, error]), /private reason|private evidence/);
+    t.like(events[2], { type: 'tool_result', output: { subtitlePolicy: { kind: 'native' } } });
+    const abort = events.filter(event => event.type === 'assistant_turn').at(-1);
+    t.is(abort.toolCalls[0].arguments.code, 'UNSUPPORTED_MEDIA_CAPABILITY');
+    t.notRegex(JSON.stringify([events, error]), /private reason|private evidence|native\.mp4/);
 });
 
 test('Agent selects actual full English text, dry-runs a passthrough join and adds dedicated audio only for a listener', async t => {
@@ -841,7 +857,7 @@ test('Chinese and Japanese bilingual dialogue takes precedence over translating 
 test('English mov_text with a misleading Chinese tag requires a clean remux; no unredacted subtitle or prompt enters progress', async t => {
     const videoLocalPath = join(tempDir, 'english.mp4');
     const path = join(tempDir, 'english.srt');
-    await writeFile(path, '1\n00:00:00,100 --> 00:00:01,000\nHello there!\n');
+    await writeFile(path, '1\n00:00:00,100 --> 00:00:00,600\nHello there!\n\n2\n00:00:00,600 --> 00:00:01,000\nI\n');
     await exec('ffmpeg', ['-v', 'error', '-i', playableMp4, '-i', path, '-c:v', 'copy', '-c:a', 'copy',
         '-c:s', 'mov_text', '-metadata:s:s:0', 'language=zho', '-movflags', '+faststart', videoLocalPath]);
     const jobMessage = Object.assign(new JobMessage(), {
@@ -855,6 +871,7 @@ test('English mov_text with a misleading Chinese tag requires a clean remux; no 
             { id: 'bad', name: 'compile_and_dry_run_plan', arguments: { nodes: [{ id: 'invalid', type: 'validate' }] } }
         ] }),
         req => {
+            t.deepEqual(JSON.parse(req.messages.at(-2).content).sampleCues, ['Hello there!', 'I']);
             t.false(JSON.parse(req.messages.at(-1).content).valid);
             return { content: 'Remuxing after the sample: Hello there!', reasoningContent: 'hidden reasoning',
                 toolCalls: [{ id: 'remux', name: 'compile_and_dry_run_plan', arguments: { nodes: [
@@ -873,6 +890,12 @@ test('English mov_text with a misleading Chinese tag requires a clean remux; no 
     t.is(result.actionMap.translation_subtitle.outputArtifact.language, 'en');
     t.is(result.actionMap.translation_subtitle.outputArtifact.format, 'srt');
     const turns = events.filter(event => event.type === 'assistant_turn');
+    const results = events.filter(event => event.type === 'tool_result');
+    t.deepEqual(turns[0].toolCalls[0].arguments, { source: 'embedded', streamIndex: 2 });
+    t.like(results[0].output, { streamIndex: 2, detectedFormat: 'srt', sampleCues: '[redacted]' });
+    t.like(results[1].output, { valid: false, stage: 'dry_run', attempt: 1 });
+    t.true(Array.isArray(results[1].output.errors) && results[1].output.errors.length > 0);
+    t.is(turns[1].toolCalls[0].arguments.nodes[1].params.profile, 'container_only');
     t.deepEqual(turns.map(turn => turn.assistantContent), [
         null, 'Remuxing after the sample: [redacted]', 'Verified the remux. Rule: [redacted]'
     ]);
