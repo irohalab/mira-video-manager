@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,10 +18,13 @@ import { ListeningTrack } from '../../domains/TranslateSubtitleAction';
 import { Cue } from './TimedText';
 
 export const OBSERVATIONS = ['meaning', 'negation', 'address', 'register', 'tone', 'culture', 'wordplay', 'unclear'];
+const SPEECH_STATUSES = ['matching_speech', 'no_matching_speech', 'uncertain'] as const;
+export type SpeechStatus = typeof SPEECH_STATUSES[number];
 
 export interface AudioCheck {
     windowId: string;
     checkedIds: string[];
+    speechEvidence: { id: string; status: SpeechStatus }[];
     observations: { id: string; kind: string; detail: string }[];
 }
 
@@ -72,10 +75,19 @@ export function audioCheckError(check: AudioCheck, window: AudioWindow, kinds: r
     if (!check.checkedIds.every(id => ids.has(id))) {
         return 'unknown cue in checkedIds';
     }
+    if (!Array.isArray(check.speechEvidence) || check.speechEvidence.length !== ids.size) {
+        return 'incomplete speechEvidence coverage';
+    }
+    const remaining = new Set(ids);
+    for (const entry of check.speechEvidence) {
+        if (!remaining.delete(entry?.id) || !SPEECH_STATUSES.includes(entry.status) || Object.keys(entry).length !== 2) {
+            return 'invalid or duplicate speechEvidence entry';
+        }
+    }
     if (!Array.isArray(check.observations)) {
         return 'missing or invalid observations';
     }
-    if (Object.keys(check).length !== 3) {
+    if (Object.keys(check).length !== 4) {
         return 'unexpected fields in audio check';
     }
     const observed = new Set<string>();

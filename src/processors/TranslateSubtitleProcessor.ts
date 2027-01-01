@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -44,7 +44,7 @@ import { ConfigManager } from '../utils/ConfigManager';
 import { LOG_END_FLAG, translatorLogPath } from '../utils/Logger';
 import { VideoProcessor } from './VideoProcessor';
 
-const PROMPT_VERSION = 5;
+const PROMPT_VERSION = 6;
 
 @injectable()
 export class TranslateSubtitleProcessor implements VideoProcessor {

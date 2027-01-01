@@ -224,9 +224,12 @@ votes. Corrections apply to subsequent runs, not silently to published files.
    MP4 `mov_text` as SRT. Decode BOM/UTF encodings and supported legacy
    encodings explicitly; report undecodable text. Keep the original extraction.
    Parse before stripping overrides. Preserve ASS actor/name, style, layer,
-   meaningful line breaks and speaker turns as hints. Exclude comments and
-   drawing-only events, not the text beside a drawing. Keep dialogue, signs,
-   lyrics and accessibility cues distinguishable.
+   meaningful line breaks and speaker turns as hints. Keep supported WebVTT
+   settings and extract vertical placement from ASS/SSA style alignment,
+   event alignment and coordinates with a known script height, or SubRip
+   alignment overrides. A raised speaker is not necessarily a sign. Exclude
+   comments and drawing-only events, not the text beside a drawing. Keep
+   dialogue, signs, lyrics and accessibility cues distinguishable.
 3. **Own the timeline in code.** Assign stable IDs by source event ordinal,
    not text, timestamp or a possibly duplicated SRT number. Keep integer
    `startMs`, `endMs`, source order, kind and source text. Validate times
@@ -297,14 +300,24 @@ Example response for one window:
 {
   "windowId": "w3",
   "checkedIds": ["c41", "c42", "c43"],
+  "speechEvidence": [
+    {"id": "c41", "status": "matching_speech"},
+    {"id": "c42", "status": "no_matching_speech"},
+    {"id": "c43", "status": "uncertain"}
+  ],
   "observations": [
     {"id": "c41", "kind": "address", "detail": "说话人用姓氏加「さん」称呼对方。"}
   ]
 }
 ```
 
-`checkedIds` records **coverage, not agreement**. It must contain every
-assigned dialogue ID exactly once. `observations` may be empty for an entire
+`checkedIds` records **coverage, not agreement**. Both `checkedIds` and
+`speechEvidence` must cover every assigned dialogue ID exactly once in the
+same window response. Match the meaning of each cue, not simply whether
+someone speaks during its interval. A paraphrase can match. Use `uncertain`
+for indistinct or ambiguous speech; dubbing is always treated as uncertain
+for this purpose. `no_matching_speech` is not a translation error or proof of
+visible text. `observations` may be empty for an entire
 window. Each note must refer to a distinct assigned ID. A specific ambiguity
 can be marked `unclear`; it is not evidence for a correction. Discard any
 legacy `mismatch` verdicts after validating their structure and IDs, before
@@ -331,8 +344,20 @@ lines, prior translated boundary lines, and any listener notes. The translator
 decides which notes fit the context. Where audio is absent, uncertain or
 conflicts with reliable text, use the text. Translate naturally across split
 sentences without guessing a subject, relationship or name. Return only
-`{id, text}` for writable IDs. Do not insert uncaptioned speech or copy notes
-into the subtitles.
+`{id, text, kind}` for writable IDs. Do not insert uncaptioned speech or copy
+notes into the subtitles.
+
+Keep source classifications unless both the original-language listener
+reports `no_matching_speech` for a dialogue cue and the translator identifies
+it as a `sign` from context (for example, two team names above overlapping
+commentary). Neither overlap nor an absent observation is enough. Without
+the listener, keep source classifications. Store the resolved kind with the
+draft; repairs, final text corrections and resume retain it.
+
+For Chinese targets the draft, repair, review and recheck **system
+instructions** request one line per cue by default. Do not inherit hard
+wrapping from the source. Retain meaningful speaker turns and structured
+on-screen text within a cue. Do not merge separate IDs.
 
 **Review the assembled episode.** Give a fresh review pass the source/target
 pairs and evidence, not just the draft. Check omissions, reversals, numbers,
@@ -364,7 +389,9 @@ sound effects or legitimate overlaps by a language heuristic alone. A bounded
 repair cannot leave unresolved structural errors or binding-term violations.
 
 Render UTF-8 WebVTT or SRT deterministically from the original order and
-timestamps. Escape format syntax, reparse the result, compare cue count,
+timestamps. Source line placement takes precedence; otherwise put signs at
+`line:5%` in WebVTT. For SubRip, map top placement to `{\an8}`. The model
+never writes formatting tags. Escape format syntax, reparse the result, compare cue count,
 order, times and text, then atomically finalize the local file. `V3` is the
 only terminal vertex. The compiler must mark **both** `S1` and `S2` with
 [OutputArtifactMeta](../../src/domains/OutputArtifactMeta.ts) so the job

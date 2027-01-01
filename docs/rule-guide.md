@@ -124,6 +124,13 @@ New translations default to Simplified Chinese. Choose **WebVTT** or **SubRip**
 and optionally enter a **Translator's note** (up to 4,000 characters) for this
 rule. Viewers can switch translated subtitles on or off.
 
+Chinese translations default to one line per cue, except for speaker changes
+and structured on-screen text. There is no need to put this in a translator's
+note. The player wraps long lines. Signs without explicit vertical placement
+appear at the top. For unmarked cues, Mira moves text to the top only when
+the listener finds no matching speech and the translator identifies a sign
+from context. This does not use video frames or OCR.
+
 Two optional instructions belong in **Conversion Instructions / Notes**:
 
 - `[force-ai-translation]` on its own line requests a translation even if a

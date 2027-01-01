@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -36,12 +36,43 @@ test('ASS event ordinals survive comments, drawings and repeated overlapping tur
     t.is(cues[0].actor, 'A');
     t.is(cues[0].layer, '2');
     for (const format of ['vtt', 'srt'] as const) {
-        const lines = new Map(cues.map(c => [c.id, '你 & 我\n3 < 4']));
+        const lines = new Map(cues.map(c => [c.id, { text: '你 & 我\n3 < 4', kind: c.kind }]));
         const rendered = renderScript(cues, lines, format);
+        t.true(rendered.includes(format === 'vtt' ? '00:00:01.200 line:5%' : '00:00:01,200\n{\\an8}'));
         const reparsed = parseScript(rendered, format, 2000);
-        t.is(reparsed[2].text, lines.get('c5'));
+        t.is(reparsed[2].text, lines.get('c5').text);
         t.deepEqual(reparsed.map(c => [c.startMs, c.endMs]), cues.map(c => [c.startMs, c.endMs]));
     }
+});
+
+test('Source placement survives translation without treating a raised speaker as a sign', t => {
+    const cues = parseScript([
+        'WEBVTT', '',
+        '00:00.100 --> 00:01.000 line:12%,start position:40% size:60% align:start unknown:unsafe',
+        '<v Sam>Wait!', '',
+        '00:00.200 --> 00:01.100 line:-1', '<c.sign>OPEN</c>'
+    ].join('\n'), 'vtt', 1200);
+    t.deepEqual(cues.map(c => c.kind), ['dialogue', 'sign']);
+    const lines = new Map(cues.map(c => [c.id, { text: c.id === 'c1' ? '等一下！' : '营业中', kind: c.kind }]));
+    const rendered = renderScript(cues, lines, 'vtt');
+    t.true(rendered.includes('line:12%,start position:40% size:60% align:start\n等一下！'));
+    t.true(rendered.includes('line:-1\n营业中'));
+    t.notRegex(rendered, /unknown|unsafe/);
+    const subrip = renderScript(cues, lines, 'srt');
+    t.true(subrip.includes('{\\an8}等一下！'));
+    t.false(subrip.includes('{\\an8}营业中'));
+    t.deepEqual(parseScript(subrip, 'srt', 1200).map(c => c.text), ['等一下！', '营业中']);
+});
+
+test('ASS alignment, style and script coordinates survive as vertical hints, not translated text', t => {
+    const cues = parseScript([
+        '[Script Info]', 'PlayResY: 720', '[V4+ Styles]', 'Format: Name, Alignment', 'Style: Top,8',
+        '[Events]', 'Format: Start, End, Style, Text',
+        'Dialogue: 0:00:00.00,0:00:01.00,Top,Hello',
+        'Dialogue: 0:00:00.00,0:00:01.00,Default,{\\an8}Hi',
+        'Dialogue: 0:00:00.00,0:00:01.00,Sign,{\\pos(200,144)}OPEN'
+    ].join('\n'), 'ass', 1000);
+    t.deepEqual(cues.map(c => [c.text, c.placement.line]), [['Hello', '5%'], ['Hi', '5%'], ['OPEN', '20%']]);
 });
 
 test('SRT and VTT ignore repeated source labels, decode explicit encodings and reject invalid timing', t => {

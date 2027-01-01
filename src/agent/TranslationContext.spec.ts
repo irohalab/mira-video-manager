@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -134,7 +134,7 @@ test('Audio endpoint receives only clip bytes and comparison evidence, never tex
         ...new FakeConfigManager().llmConfig(), listenerModel: 'listen', listenerApiBaseUrl: 'https://audio.example/v1'
     });
     const client = new OpenAiAudioComparisonClient(config);
-    const result = { windowId: 'w1', checkedIds: ['c1'], observations: [] };
+    const result = { windowId: 'w1', checkedIds: ['c1'], speechEvidence: [{ id: 'c1', status: 'uncertain' }], observations: [] };
     client.fetchFn = async (url, init) => {
         t.is(String(url), 'https://audio.example/v1/chat/completions');
         t.false(new Headers(init.headers).has('Authorization'));

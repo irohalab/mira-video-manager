@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -51,6 +51,7 @@ const reading = {
 };
 const good = { c1: '守夜人！', c2: '亚历，等等！', c3: '亚历，走吧。', c4: '【门声】' };
 const cleanReview = { issues: [], suggestions: [] };
+const speechEvidence = ['c1', 'c2', 'c3'].map(id => ({ id, status: 'matching_speech' as const }));
 const script = [
     '1\n00:00:00,300 --> 00:00:01,000\nThe Watch!',
     '1\n00:00:00,900 --> 00:00:01,800\nAlex, wait!',
@@ -63,7 +64,7 @@ function reply(data: any, lines = good) {
         return reading;
     }
     if (data.writable) {
-        return { translations: data.writable.map(c => ({ id: c.id, text: lines[c.id] })) };
+        return { translations: data.writable.map(c => ({ id: c.id, text: lines[c.id], kind: c.kind })) };
     }
     return cleanReview;
 }
@@ -172,6 +173,10 @@ test('Read, draft by scene, review and repair pinned lines, then deliver three t
         t.is(data.targetLanguage, 'zh-Hans');
         t.false(req.prompt.includes('Future'));
         t.is(data.ruleNote, 'test note');
+        if (data.stage !== 'read') {
+            t.regex(req.systemPrompt, /中文译文.*默认单行/);
+            t.notRegex(req.prompt, /中文译文.*默认单行/);
+        }
         t.is(data.context.series.summary, 'A city at night');
         t.is(data.context.episodeSummary, data.stage === 'read' ? 'Late twist' : undefined);
         if (data.stage === 'draft') {
@@ -235,7 +240,7 @@ test('Text-only review limits corrections to the current pairs and retries only 
     const reviews: string[] = [];
     const { processor, action } = await prepare(scripted((data, req) => {
         if (data.writable) {
-            return { translations: data.writable.map(c => ({ id: c.id, text: '亚历，等等！' })) };
+            return { translations: data.writable.map(c => ({ id: c.id, text: '亚历，等等！', kind: 'sign' })) };
         }
         if (data.stage !== 'review') {
             return reply(data);
@@ -260,9 +265,58 @@ test('Text-only review limits corrections to the current pairs and retries only 
     }));
     const path = await processor.process(action);
     t.deepEqual(reviews, ['c1', 'c1', 'c101']);
-    t.is(parseScript(await readFile(path, 'utf8'), 'vtt', 5000).length, 101);
+    const rendered = await readFile(path, 'utf8');
+    t.is(parseScript(rendered, 'vtt', 5000).length, 101);
+    t.notRegex(rendered, /line:/);
     t.regex(logs.join(' '), /review \(c1-c100\).*outside/);
     t.notRegex(logs.join(' '), /private reason|private correction/);
+});
+
+test('Only corroborated scoreboard text moves above overlapping speech, including after repair and resume', async t => {
+    let calls = 0;
+    const listener: AudioComparisonClient = {
+        compare: async ({ windowId, cues }) => {
+            calls++;
+            return {
+                windowId, checkedIds: cues.map(c => c.id), observations: [],
+                speechEvidence: [
+                    { id: 'c2', status: 'matching_speech' },
+                    { id: 'c1', status: 'no_matching_speech' },
+                    { id: 'c3', status: 'uncertain' }
+                ]
+            };
+        }
+    };
+    const { prepare, source } = await fixture(t, listener);
+    await writeFile(source.outputPath, script.replace('01,000\nThe Watch!', '02,500\nHOME\nVISITORS'));
+    const lines = { ...good, c1: '主队\n客队' };
+    const client = scripted(data => {
+        if (data.stage === 'draft') {
+            if (data.writable[0].id === 'c1') {
+                t.deepEqual(data.writable.map(c => c.speechEvidence), ['no_matching_speech', 'matching_speech']);
+            }
+            return { translations: data.writable.map(c => ({ id: c.id, text: lines[c.id], kind: 'sign' })) };
+        }
+        if (data.stage === 'review') {
+            t.deepEqual(data.pairs.map(c => c.kind), ['sign', 'dialogue', 'dialogue', 'accessibility']);
+            return { issues: [{ id: 'c1', reason: 'wording', correction: lines.c1 }], suggestions: [] };
+        }
+        if (data.stage === 'repair') {
+            t.is(data.writable[0].kind, 'sign');
+            return { translations: [{ id: 'c1', text: lines.c1, kind: 'dialogue' }] };
+        }
+        if (data.stage === 'recheck') {
+            return { issues: [{ id: 'c1', reason: 'wording', correction: '主场\n客场' }], suggestions: [] };
+        }
+        return reply(data);
+    });
+    const first = await prepare(client);
+    const output = await readFile(await first.processor.process(first.action), 'utf8');
+    t.true(output.includes('00:00:00.300 --> 00:00:02.500 line:5%\n主场\n客场'));
+    t.is(output.match(/line:/g).length, 1);
+    const resumed = await prepare(scripted(() => t.fail('Unexpected request on resume')));
+    t.is(await readFile(await resumed.processor.process(resumed.action), 'utf8'), output);
+    t.is(calls, 1);
 });
 
 test('Final recheck applies validated corrections to repaired cues and neighbors without another model pass', async t => {
@@ -394,7 +448,7 @@ test('Listener retries malformed replies and incomplete coverage inside Markdown
     let calls = 0;
     listener.fetchFn = async () => {
         const content = ++calls === 1 ? 'invalid private response' : '```\n' + JSON.stringify({
-            windowId: 'w1', checkedIds: calls === 2 ? ['c1', 'c2'] : ['c1', 'c2', 'c3'], observations: []
+            windowId: 'w1', checkedIds: calls === 2 ? ['c1', 'c2'] : ['c1', 'c2', 'c3'], speechEvidence, observations: []
         }) + '\n```';
         return Response.json({ choices: [{ finish_reason: 'stop', message: { content } }] });
     };
@@ -414,10 +468,32 @@ test('Listener retries malformed replies and incomplete coverage inside Markdown
     t.notRegex(logs.join(' '), /listener-secret|invalid private response|Alex|input_audio/);
 });
 
+test('Listener rejects duplicate and unknown speech evidence even with complete checked IDs', async t => {
+    const listener = listenerClient();
+    let calls = 0;
+    listener.fetchFn = async () => {
+        const evidence = [...speechEvidence];
+        if (++calls === 1) {
+            evidence[0] = evidence[1];
+        } else if (calls === 2) {
+            evidence[0] = { ...evidence[0], id: 'c99' };
+        }
+        const content = JSON.stringify({
+            windowId: 'w1', checkedIds: ['c1', 'c2', 'c3'], observations: [], speechEvidence: evidence
+        });
+        return Response.json({ choices: [{ finish_reason: 'stop', message: { content } }] });
+    };
+    const { prepare, logs } = await fixture(t, listener);
+    const { processor, action } = await prepare(scripted(data => reply(data)));
+    await processor.process(action);
+    t.is(calls, 3);
+    t.is(logs.filter(line => line.includes('invalid or duplicate speechEvidence')).length, 2);
+});
+
 test('Fenced listener JSON works on the first attempt and private chat retains the original Markdown', async t => {
     const listener = listenerClient();
     const note = { id: 'c2', kind: 'tone', detail: 'Hesitant delivery' };
-    const check = { windowId: 'w1', checkedIds: ['c1', 'c2', 'c3'], observations: [note] };
+    const check = { windowId: 'w1', checkedIds: ['c1', 'c2', 'c3'], speechEvidence, observations: [note] };
     const content = '  ```json\n' + JSON.stringify(check, null, 2) + '\n```  ';
     let calls = 0;
     listener.fetchFn = async () => {
@@ -471,7 +547,7 @@ test('Legacy listener verdicts cannot veto a window or displace useful notes and
         const body = JSON.parse(init.body as string);
         t.notRegex(body.messages[0].content, /mismatch/);
         const content = ++calls < 3 ? '{' : JSON.stringify({
-            windowId: 'w1', checkedIds: ['c1', 'c2', 'c3'],
+            windowId: 'w1', checkedIds: ['c1', 'c2', 'c3'], speechEvidence,
             observations: [
                 { id: 'c1', kind: 'mismatch', detail: 'private verdict' },
                 note,
@@ -528,6 +604,7 @@ test('Cancel discards late draft, resume reuses checked audio and earlier scene 
             t.is(input.cues[0].startMs, 50);
             t.deepEqual(input.cues.map(c => c.id), ['c1', 'c2', 'c3']);
             return { windowId: input.windowId, checkedIds: heard === 1 ? [] : ['c1', 'c2', 'c3'],
+                speechEvidence,
                 observations: [{ id: 'c1', kind: 'unclear', detail: 'Overlap' }] };
         }
     };
@@ -565,9 +642,9 @@ test('Cancel discards late draft, resume reuses checked audio and earlier scene 
 });
 
 test('Corrupt responses, persistent pin violations and missing listener coverage fail closed', async t => {
-    for (const corruption of ['foreign', 'markup', 'pin', 'provider', 'listener']) {
+    for (const corruption of ['foreign', 'markup', 'kind', 'pin', 'provider', 'listener']) {
         const listener: AudioComparisonClient = { compare: async req => ({
-            windowId: req.windowId, checkedIds: ['c1', 'c1', 'c3'], observations: []
+            windowId: req.windowId, checkedIds: ['c1', 'c1', 'c3'], speechEvidence, observations: []
         }) };
         const { prepare, logs } = await fixture(t, corruption === 'listener' ? listener : undefined);
         const { processor, action } = await prepare(scripted(data => {
@@ -578,6 +655,8 @@ test('Corrupt responses, persistent pin violations and missing listener coverage
                 const result = reply(data) as any;
                 if (corruption === 'foreign') {
                     result.translations[0].id = 'c9';
+                } else if (corruption === 'kind') {
+                    result.translations[0].kind = 'line:0';
                 } else {
                     result.translations[0].text = corruption === 'markup' ? '<b>bad</b>' : '未绑定';
                 }
@@ -617,7 +696,8 @@ test('Dialogue windows are bounded, exclude signs and skip gaps; reference align
     t.is(windows.length, 3);
     t.true(windows.every(w => w.endMs - w.startMs <= 120000));
     t.deepEqual(windows.flatMap(w => w.cues.map(c => c.id)), [...dialogue.map(c => c.id), 'last']);
-    t.false(validCheck({ windowId: 'w3', checkedIds: ['last'], observations: [{ id: 'sign', kind: 'tone', detail: 'a' }] }, windows.at(-1)));
+    t.false(validCheck({ windowId: 'w3', checkedIds: ['last'], speechEvidence: [{ id: 'last', status: 'uncertain' }],
+        observations: [{ id: 'sign', kind: 'tone', detail: 'a' }] }, windows.at(-1)));
     const reference = [{ ...dialogue[2], text: 'unrelated' }, { ...dialogue[0], text: 'first', endMs: 1000 },
         { ...dialogue[0], text: 'second', startMs: 1100 }];
     t.deepEqual(alignReference(dialogue.slice(0, 2), reference).get('c0'), ['first', 'second']);
