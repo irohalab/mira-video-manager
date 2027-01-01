@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -94,7 +94,7 @@ async function execute(task: SubtitleTask) {
                 throw new Error('Incomplete source dialogue coverage');
             }
             const reference = task.reference && parseTrack(task.reference, task.durationMs);
-            const lines = task.type === 'preview' ? new Map(source.map(c => [c.id, `Sample ${c.id}`]))
+            const lines = task.type === 'preview' ? new Map(source.map(c => [c.id, { text: `Sample ${c.id}`, kind: c.kind }]))
                 : await translate(task, source, reference);
             return encoder.encode(renderScript(source, lines, task.format));
         }

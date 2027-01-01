@@ -80,7 +80,9 @@ time range, cue count, elapsed time and reason. For HTTP requests, it also
 shows the sanitized route, model, whether an API key was configured, and
 request size in bytes. A successful attempt logs the number of notes. Zero
 notes is valid: `checkedIds` records which cues the model listened to, not
-whether it had anything to add. After three failed attempts the job error
+whether it had anything to add. Each ID must also have one `speechEvidence`
+entry (`matching_speech`, `no_matching_speech`, or `uncertain`).
+After three failed attempts the job error
 includes the last failure. Cancellation stops retries.
 
 - For a non-Azure host, `https://host` sends `POST /chat/completions`.
@@ -91,7 +93,8 @@ includes the last failure. Cancellation stops retries.
   listener base URL never inherits the text provider's key.
 - For `413`, compare `requestBytes` (including base64 audio) with upload
   limits at both the proxy and provider. A `200` with invalid JSON or
-  incomplete `checkedIds` means the listener did not return a usable response.
+  incomplete `checkedIds` or `speechEvidence` means the listener did not
+  return a usable response.
 - In **TranslateSubtitle → AI Translator Chat Log**,
   open the **Listen** entry for the window and attempt. The executor records
   `choices[0].message.content` as `response.content` before parsing, including

@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,9 +20,9 @@ import { Term, validateTerm } from '../../domains/TranslationTerm';
 import type { GuideSnapshot } from '../../entity/TranslationGuide';
 import type { TermProposal } from '../../repository/TranslationGuideRepository';
 import type { LlmGenerateStructuredRequest } from '../LlmClient';
-import { AudioCheck, AudioWindow, audioWindows, validCheck } from './AudioWindow';
+import { AudioCheck, AudioWindow, audioWindows, SpeechStatus, validCheck } from './AudioWindow';
 import { ReviewValidationError } from './ReviewValidationError';
-import { Cue, validateLines } from './TimedText';
+import { Cue, CUE_KINDS, Draft, validateLines } from './TimedText';
 import { EpisodeContext } from './TranslationContext';
 
 interface Reading {
@@ -49,7 +49,7 @@ export interface TranslationCheckpoint {
     reading?: Reading;
     scenes?: string[][];
     checks: Record<string, AudioCheck>;
-    drafts: Record<string, string>;
+    drafts: Record<string, Draft>;
     proposals?: TermProposal[];
 }
 
@@ -89,12 +89,17 @@ const READ = `翻译前先通读材料。用 sceneStarts 标出每段对话起�
 const RECONCILE = `${READ}
 合并 sections 中各段的分析，去掉重叠部分的重复内容，整理成本集笔记。只使用各段已引用的字幕 ID，证据冲突时不要强行下结论。`;
 
-const DRAFT = `只翻译 writable 中的字幕，neighbours 仅供理解上下文。translations 中每个待译 ID 必须且只能对应一条 {id, text}。
+const CHINESE_LAYOUT = `中文译文每条字幕默认单行。不要照搬原文因行宽或排版产生的换行，不要主动折行，播放器会自动换行。
+仅在同一条字幕内切换说话人或画面文字有明确语义结构时保留必要换行。审校时也要删除多余换行，不得合并不同 ID。`;
+
+const DRAFT = `只翻译 writable 中的字幕，neighbours 仅供理解上下文。translations 中每个待译 ID 必须且只能对应一条 {id, text, kind}。
+沿用源字幕 kind。只有 dialogue 的 speechEvidence 为 no_matching_speech 且文字内容、相邻对白、参考字幕等上下文能明确佐证是画面文字（如记分牌、招牌）时，才可改为 sign。
+speechEvidence 针对这一条字幕，不是整个时段。时间重叠、没有对应话语、排版或缺少 audio 提示本身都不能证明是画面文字。证据不足时保持原分类。不得输出位置标记。
 译文要自然、简练，符合人物的语气。保留说话人切换和有意义的换行，跨条拆分的句子要连起来理解。
 在不改变原意的前提下，可借助参考资料保留转述中淡化的称呼、亲疏变化、语气、文化含义和双关。
 拿不准时贴近原文，采用中性表达。不要臆测人物关系，也不要添加解说或原字幕中没有的台词。`;
 const REPAIR = `${DRAFT}
-根据 issues 逐条修正已有译文，只返回 writable 指定的字幕。`;
+根据 issues 逐条修正已有译文，只返回 writable 指定的字幕。修正时保持当前 kind 不变。`;
 
 const REVIEW_RULES = `不要仅因原声与字幕的表达方式不同或译文未采纳 audio 提示就报错。人名和音效可以保留原文。
 只引用本次 pairs 中的字幕 ID。recurring、notes 和 earlierSuggestions 仅供参考，不要引用其中其他字幕的 ID。
@@ -118,13 +123,14 @@ const READING = object({
     notes: array(object({ cueIds: ids, detail: str, speaker: str, addressee: str, scope: str })),
     recurringTerms: array(object({ source: str, cueIds: ids }))
 });
-const LINES = object({ translations: array(object({ id: str, text: str })) });
+const LINES = object({ translations: array(object({ id: str, text: str, kind: { type: 'string', enum: CUE_KINDS } })) });
 
 export class EpisodeTranslator {
     private readonly reference: Map<string, string[]>;
     private readonly state: TranslationCheckpoint;
     private readonly byId: Map<string, { cue: Cue; index: number }>;
     private readonly observations = new Map<string, AudioCheck['observations'][number]>();
+    private readonly speech = new Map<string, SpeechStatus>();
 
     constructor(private input: EpisodeInput) {
         this.state = input.checkpoint;
@@ -132,7 +138,7 @@ export class EpisodeTranslator {
         this.byId = new Map(input.source.map((cue, index) => [cue.id, { cue, index }]));
     }
 
-    public async translate(): Promise<Map<string, string>> {
+    public async translate(): Promise<Map<string, Draft>> {
         const { source, save } = this.input;
         if (!this.state.reading) {
             this.state.reading = await this.read();
@@ -163,7 +169,7 @@ export class EpisodeTranslator {
             const { issues, suggestions } = await this.review(source, drafts, false);
             const repairs = new Map(issues.map(issue => [issue.id, issue]));
             for (const cue of source) {
-                const missing = this.missingPins(cue, drafts.get(cue.id));
+                const missing = this.missingPins(cue, drafts.get(cue.id).text);
                 if (missing.length) {
                     repairs.set(cue.id, { id: cue.id, reason: '未使用核准译法', correction: missing.join('、') });
                 }
@@ -189,7 +195,7 @@ export class EpisodeTranslator {
                     const corrections = validateLines(checked.issues.map(({ id, correction }) => ({ id, text: correction })),
                         checked.issues.map(issue => issue.id));
                     for (const [id, text] of corrections) {
-                        drafts.set(id, text);
+                        drafts.set(id, { ...drafts.get(id), text });
                     }
                     this.input.progress(`Applied final subtitle corrections: ${[...corrections.keys()].join(',')}`);
                 }
@@ -197,7 +203,7 @@ export class EpisodeTranslator {
             }
             this.checkPins(drafts);
             this.state.drafts = Object.fromEntries(drafts);
-            this.state.proposals = suggestions.filter(s => s.cueIds.some(id => mentions(drafts.get(id), s.target)));
+            this.state.proposals = suggestions.filter(s => s.cueIds.some(id => mentions(drafts.get(id).text, s.target)));
             await save();
         }
         this.checkPins(drafts);
@@ -239,6 +245,9 @@ export class EpisodeTranslator {
             for (const id of result.checkedIds) {
                 checked.add(id);
             }
+            for (const entry of result.speechEvidence) {
+                this.speech.set(entry.id, audioTrack.dub ? 'uncertain' : entry.status);
+            }
             for (const observation of result.observations) {
                 this.observations.set(observation.id, observation);
             }
@@ -252,7 +261,7 @@ export class EpisodeTranslator {
         }
     }
 
-    private async write(cues: Cue[], drafts: Map<string, string>, issues?: Issue[]): Promise<Map<string, string>> {
+    private async write(cues: Cue[], drafts: Map<string, Draft>, issues?: Issue[]): Promise<Map<string, Draft>> {
         const { source } = this.input;
         const nearby = new Set<Cue>();
         for (const cue of cues) {
@@ -267,10 +276,25 @@ export class EpisodeTranslator {
             writable: cues.map(c => this.evidence(c, drafts)), issues,
             neighbours: [...nearby].map(c => this.evidence(c, drafts)),
             notes: this.notes(cues), names: this.names(cues)
-        }, result => validateLines(result.translations, cues.map(c => c.id)));
+        }, (result: { translations: (Draft & { id: string })[] }) => {
+            const lines = validateLines(result.translations.map(({ id, text }) => ({ id, text })), cues.map(c => c.id));
+            const translated = new Map<string, Draft>();
+            for (const { id, kind } of result.translations) {
+                if (!CUE_KINDS.includes(kind)) {
+                    throw new Error('Invalid subtitle cue kind');
+                }
+                const original = this.byId.get(id).cue.kind;
+                const inferredSign = original === 'dialogue' && kind === 'sign' && this.speech.get(id) === 'no_matching_speech';
+                translated.set(id, {
+                    text: lines.get(id),
+                    kind: drafts.get(id)?.kind ?? (inferredSign ? 'sign' : original)
+                });
+            }
+            return translated;
+        });
     }
 
-    private async review(source: readonly Cue[], drafts: Map<string, string>, recheck: boolean): Promise<Review> {
+    private async review(source: readonly Cue[], drafts: Map<string, Draft>, recheck: boolean): Promise<Review> {
         const all: Review = { issues: [], suggestions: [] };
         const sections = partition(source, 100, 12000);
         const terms = new Set(this.state.reading.recurringTerms.map(t => t.source));
@@ -279,12 +303,12 @@ export class EpisodeTranslator {
             term.aliases?.forEach(alias => terms.add(alias));
         }
         const uses = [...terms].map(term => ({
-            term, uses: this.input.source.filter(c => mentions(c.text, term)).map(c => ({ id: c.id, text: drafts.get(c.id) }))
+            term, uses: this.input.source.filter(c => mentions(c.text, term)).map(c => ({ id: c.id, text: drafts.get(c.id).text }))
         })).filter(group => group.uses.length > 1);
         for (const section of sections) {
             const assigned = new Set(section.map(c => c.id));
             const pairs = section.map(c => {
-                const line = drafts.get(c.id);
+                const line = drafts.get(c.id).text;
                 const dense = line.length * 1000 / (c.endMs - c.startMs) > 20 || line.split('\n').some(l => l.length > 42);
                 const unchanged = line.length > 10 && line === c.text;
                 return { ...this.evidence(c, drafts), dense, unchanged };
@@ -338,8 +362,12 @@ export class EpisodeTranslator {
         return all;
     }
 
-    private evidence(c: Cue, drafts?: Map<string, string>) {
-        return { ...c, reference: this.reference.get(c.id), audio: this.observations.get(c.id), translation: drafts?.get(c.id) };
+    private evidence(c: Cue, drafts?: Map<string, Draft>) {
+        const draft = drafts?.get(c.id);
+        return {
+            ...c, kind: draft?.kind ?? c.kind, reference: this.reference.get(c.id),
+            audio: this.observations.get(c.id), speechEvidence: this.speech.get(c.id), translation: draft?.text
+        };
     }
 
     private names(cues: readonly Cue[]): string[] {
@@ -366,9 +394,9 @@ export class EpisodeTranslator {
             !text.includes(term.target)).map(term => term.target);
     }
 
-    private checkPins(drafts: Map<string, string>): void {
+    private checkPins(drafts: Map<string, Draft>): void {
         for (const cue of this.input.source) {
-            if (!drafts.has(cue.id) || this.missingPins(cue, drafts.get(cue.id)).length) {
+            if (!drafts.has(cue.id) || this.missingPins(cue, drafts.get(cue.id).text).length) {
                 throw new Error(`Unresolved approved term or missing draft at ${cue.id}`);
             }
         }
@@ -377,6 +405,7 @@ export class EpisodeTranslator {
     private async request<T>(stage: string, instruction: string, schema: ReturnType<typeof object>, cues: readonly Cue[],
                              data: object, accept: (value: any) => T): Promise<T> {
         const { progress, model, language, prompt } = this.input;
+        const layout = /^zh(?:-|$)/i.test(language) && stage !== 'read' && stage !== 'reconcile' ? `\n${CHINESE_LAYOUT}` : '';
         const { guide, context } = this.state;
         const { series, episodeNo, episodeTitles } = context;
         const payload = JSON.stringify({
@@ -398,7 +427,7 @@ export class EpisodeTranslator {
         let failure: string;
         for (let attempt = 0; attempt < 2; attempt++) {
             const result = await this.input.generate({
-                model, temperature: 0, systemPrompt: `${SYSTEM}\n\n${instruction}${retryHint}`, jsonSchema: schema,
+                model, temperature: 0, systemPrompt: `${SYSTEM}\n\n${instruction}${layout}${retryHint}`, jsonSchema: schema,
                 schemaInstruction: '只返回符合以下 JSON Schema 的有效 JSON 对象：', prompt: payload
             });
             if ('error' in result) {
