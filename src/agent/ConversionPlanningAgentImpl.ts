@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -55,7 +55,7 @@ import {
     PlanningOutput
 } from './ConversionPlanningAgent';
 import { LlmApiError } from './LlmApiError';
-import { LlmClient, LlmMessage, LlmToolDefinition, LlmUsage } from './LlmClient';
+import { LlmClient, LlmMessage, LlmToolDefinition, LlmTurnResult, LlmUsage } from './LlmClient';
 import { compilePlanToActionMap, PlannedNode, translationInputs } from './PlanGraphCompiler';
 import { allowsTranslation, indexSelector, inspectSubtitlePolicy, scriptExtraction, SubtitlePolicy } from './translation/SubtitlePolicy';
 import { SubtitleWorker } from './translation/SubtitleWorker';
@@ -433,7 +433,7 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
             for (let turn = 1; turn <= maxTurns; turn++) {
                 this.throwIfAborted(combinedSignal, input.signal);
 
-                let turnResult;
+                let turnResult: LlmTurnResult;
                 try {
                     turnResult = await this._llmClient.chatWithTools({
                         model: llmCfg.planningModel,
@@ -467,6 +467,11 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
 
                 const turnTimestamp = new Date().toISOString();
                 const assistantContent = plannerLogContent(turnResult.content, privateText);
+                const loggedCalls = turnResult.toolCalls.map(tc => ({
+                    toolCallId: tc.id,
+                    toolName: tc.name,
+                    arguments: plannerLogPayload(tc.arguments || {}, privateText)
+                }));
                 const turnLog: AgentPlanningTurnLog = {
                     turn,
                     timestamp: turnTimestamp,
@@ -485,11 +490,7 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                     ...(turnLog.reasoningSummary ? { reasoningSummary: turnLog.reasoningSummary } : {}),
                     ...(turnResult.usage ? { usage: turnResult.usage } : {}),
                     ...(trace.totalUsage ? { totalUsage: { ...trace.totalUsage } } : {}),
-                    toolCalls: turnResult.toolCalls.map((tc) => ({
-                        toolCallId: tc.id,
-                        toolName: tc.name,
-                        arguments: privatePlan ? {} : tc.arguments || {}
-                    }))
+                    toolCalls: loggedCalls
                 });
 
                 const calledNames = turnResult.toolCalls.map((tc) => tc.name);
@@ -543,18 +544,14 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                     continue;
                 }
 
-                for (const toolCall of turnResult.toolCalls) {
+                for (const [index, toolCall] of turnResult.toolCalls.entries()) {
                     this.throwIfAborted(combinedSignal, input.signal);
+                    const toolRecord: AgentToolExecutionRecord = { ...loggedCalls[index], durationMs: 0 };
+                    turnLog.toolCalls.push(toolRecord);
 
                     if (toolCall.arguments?._parseError) {
                         const parseErrMsg = privatePlan ? 'Invalid JSON arguments' : `Invalid JSON arguments: ${toolCall.arguments._parseError}`;
-                        turnLog.toolCalls.push({
-                            toolCallId: toolCall.id,
-                            toolName: toolCall.name,
-                            arguments: privatePlan ? {} : toolCall.arguments,
-                            error: parseErrMsg,
-                            durationMs: 0
-                        });
+                        toolRecord.error = parseErrMsg;
                         await emitEvent({
                             type: 'tool_result',
                             turn,
@@ -574,14 +571,6 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                     }
 
                     const toolStartMs = Date.now();
-                    const toolRecord: AgentToolExecutionRecord = {
-                        toolCallId: toolCall.id,
-                        toolName: toolCall.name,
-                        arguments: privatePlan ? {} : toolCall.arguments || {},
-                        durationMs: 0
-                    };
-                    turnLog.toolCalls.push(toolRecord);
-
                     try {
                         const toolOutput = await this.executeTool(
                             toolCall.name,
@@ -596,7 +585,7 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
                                 privateText.add(cue);
                             }
                         }
-                        toolRecord.output = privatePlan ? { valid: toolOutput.valid } : toolOutput;
+                        toolRecord.output = plannerLogPayload(toolOutput, privateText);
 
                         await emitEvent({
                             type: 'tool_result',
@@ -1531,6 +1520,35 @@ export class ConversionPlanningAgentImpl implements ConversionPlanningAgent {
             });
         });
     }
+}
+
+const PRIVATE_TOOL_FIELDS = new Set([
+    '_parseError', '_rawArguments', 'reason', 'evidence', 'ffmpegStderr', 'archiveEntry', 'archiveEntries', 'sampleCues'
+]);
+
+function plannerLogPayload(payload: Record<string, unknown>, privateText: Set<string>): Record<string, unknown> {
+    if (!privateText.size) {
+        return payload;
+    }
+    // Only the log copy is redacted. The tools and the model still need the original values.
+    function copyObject(value: object): Record<string, unknown> {
+        return Object.fromEntries(Object.entries(value).map(([key, field]) => [
+            privateText.has(key) ? '[redacted]' : key,
+            PRIVATE_TOOL_FIELDS.has(key) ? '[redacted]' : copyValue(field)
+        ]));
+    }
+
+    function copyValue(value: unknown): unknown {
+        if (typeof value === 'string') {
+            return plannerLogContent(value, privateText);
+        }
+        if (Array.isArray(value)) {
+            return value.map(copyValue);
+        }
+        return value && typeof value === 'object' ? copyObject(value) : value;
+    }
+
+    return copyObject(payload);
 }
 
 function plannerLogContent(content: string | null, privateText: Set<string>): string | null {

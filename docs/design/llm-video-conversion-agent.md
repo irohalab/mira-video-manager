@@ -290,6 +290,20 @@ One executor vertex reads the episode, builds a Bangumi guide, checks every dial
 | `list_installed_fonts` | Lists available font family names in `ConfigManager.fontsDir()`. |
 | `compile_and_dry_run_plan` | Runs the deterministic Graph Compiler on `PlannedNode[]`, then executes `ffmpeg` vertices on a **5-second sample slice** (`-ss <probeOffset> -t 5`) in a scratch subdirectory (mocking/slicing `TranslateSubtitle` to those 5 seconds) and checks the sample video output with `MediaContainer.isPlayable()`, `VideoStream.isPlayable()`, and `AudioStream.isPlayable()`. Returns either `{ valid: true, actionMap }` or `{ valid: false, errors, ffmpegStderr }` so the Agent can self-correct before committing to a full encode. |
 
+### Planner chat in job details
+
+The **AI Planner Chat Log** pairs each model function call (`assistant_turn`)
+with its executor result (`tool_result`) by turn and tool call ID. No assistant
+prose is required. `inspect_job_media` and `list_installed_fonts` take no
+arguments; their results contain the inspection data.
+
+Enabling translation does not hide the proposed graph, stream metadata,
+subtitle policy or dry-run diagnostics. The executor masks private values in
+the log copy only, including input paths, instructions, credentials, sampled
+dialogue, archive entries, raw parse failures, stderr and free-form abort
+details. Execution and model replay use the original payloads. Older logs
+that stored only `{}` or `valid` cannot recover the omitted fields.
+
 ### Agent Decision Policy
 
 1. **Already Playable 0-Subtitle MP4 Input**: If `videoFile` has `subtitleStreamCount === 0` (and no external subtitles in `otherFiles`), `subtitleRequired` is `false`, and the container is already streamable MP4 + 8-bit `yuv420p` `h264` + single `aac` audio, use a standalone `ValidateAction` (`[V1: Validate]`). Note that `.mp4` containers *can* contain embedded soft-subtitle streams (`mov_text` / `tx3g`, `webvtt`, `dvd_subtitle`) which browsers do not render during progressive `<video>` playback—so softsub MP4s with `subtitleStreamCount > 0` must burn in the target subtitle rather than using standalone `Validate`.
