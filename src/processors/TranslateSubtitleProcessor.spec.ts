@@ -15,7 +15,7 @@
  */
 
 import 'reflect-metadata';
-import { RemoteFile } from '@irohalab/mira-shared';
+import { RabbitMQService, RemoteFile } from '@irohalab/mira-shared';
 import test, { ExecutionContext } from 'ava';
 import { execFile } from 'child_process';
 import { randomUUID } from 'crypto';
@@ -36,6 +36,12 @@ import { JobType } from '../domains/JobType';
 import { Job } from '../entity/Job';
 import { Vertex } from '../entity/Vertex';
 import { JobExecutor } from '../JobExecutor';
+import { JobManager } from '../JobManager/JobManager';
+import { VertexManagerImpl } from '../JobManager/VertexManagerImpl';
+import { JobReconciliationService } from '../services/JobReconciliationService';
+import { retranslationSource } from '../agent/translation/SubtitlePolicy';
+import { AudioExtractor } from './extractors/AudioExtractor';
+import { LocalExtractProcessor } from './LocalExtractProcessor';
 import { FileManageService } from '../services/FileManageService';
 import { S3Service } from '../services/S3Service';
 import { FakeConfigManager } from '../test-helpers/FakeConfigManager';
@@ -161,6 +167,106 @@ async function fixture(t: ExecutionContext, listener?: AudioComparisonClient) {
     };
     return { prepare, logs, guide, key, finish, job, source, dir };
 }
+
+test('retranslation downloads only saved inputs, listens, finishes without video metadata, and replays only the new subtitle', async t => {
+    const db = new FakeDatabaseService();
+    const config = new FakeConfigManager();
+    config.profilePath = join(process.cwd(), '.subtitle-test-' + randomUUID());
+    t.teardown(() => rm(config.profilePath, { recursive: true, force: true }));
+    config.storageType = () => 'S3';
+    config.s3Config = () => ({ region: 'us-east-1' });
+    config.s3publicConfig = () => ({ videoBucket: 'videos', imageBucket: 'images' });
+    config.subtitleArchiveBucket = () => 'private';
+    const job = new Job();
+    job.status = JobStatus.Queueing;
+    job.jobMessageId = randomUUID();
+    job.jobMessage = Object.assign(new JobMessage(), {
+        id: job.jobMessageId, jobId: job.id, videoId: 'video', bangumiId: 'series',
+        operation: 'retranslate' as const, targetSubtitleLanguage: 'zh-Hans',
+        jobType: JobType.NORMAL_JOB, useAgent: true, agentConfig: { allowAiTranslation: true },
+        videoFile: { filename: 'saved.mp4', fileUri: 's3://videos/saved.mp4' },
+        otherFiles: [{ filename: 'source.srt', fileUri: 's3://private/original.srt',
+            artifactMeta: { kind: 'subtitle', origin: 'source', clientPlayable: false, language: 'en', format: 'srt' } }]
+    });
+    t.throws(() => retranslationSource(job.jobMessage, config), {message: /listener/});
+    config.llmConfig = () => ({ ...new FakeConfigManager().llmConfig(), listenerModel: 'listener' });
+    t.throws(() => retranslationSource({...job.jobMessage, otherFiles: []}, config), {message: /archived/});
+    const sentry = new FakeSentry();
+    const s3 = new S3Service(config);
+    const files = new FileManageService(config, s3, sentry);
+    const downloads: string[] = [];
+    s3.download = async (uri, dest) => {
+        downloads.push(uri);
+        if (uri.endsWith('.srt')) {
+            return writeFile(dest, script);
+        }
+        await promisify(execFile)('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=32x32:d=5',
+            '-f', 'lavfi', '-i', 'sine=duration=5', '-c:v', 'mpeg4', '-c:a', 'aac', dest]);
+    };
+    let listened = 0;
+    const listener: AudioComparisonClient = {
+        compare: async ({windowId, cues}) => {
+            listened++;
+            return {windowId, checkedIds: cues.map(c => c.id), observations: [], speechEvidence};
+        }
+    };
+    const vm = new VertexManagerImpl(type => {
+        if (type === ActionType.Extract) {
+            return new LocalExtractProcessor(config, (vertex, log) => new AudioExtractor(vertex, log), sentry, files);
+        }
+        t.is(type, ActionType.TranslateSubtitle);
+        return new TranslateSubtitleProcessor(config, db, scripted(data => reply(data)), listener,
+            new TranslationContext(config), files);
+    }, db, config, sentry, files);
+    const jm = new JobManager(db, config, () => vm, files, null, sentry);
+    t.teardown(() => jm.dispose());
+    await db.getJobRepository().save(job);
+    const done = new Promise<void>((resolve, reject) => {
+        jm.events.once(JobManager.EVENT_JOB_FINISHED, () => resolve());
+        jm.events.once(JobManager.EVENT_JOB_FAILED, () => reject(new Error('Retranslation failed')));
+    });
+    await jm.start(job.id, 'executor', false);
+    await done;
+    await vm.stop();
+    t.deepEqual(downloads, ['s3://videos/saved.mp4', 's3://private/original.srt']);
+    t.is(listened, 1);
+    t.is((await db.getJobRepository().findOne({id: job.id})).status, JobStatus.Finished);
+    t.falsy(job.metadata);
+    t.deepEqual(Object.keys(job.actionMap), ['audio', 'translate']);
+    const outputs = await db.getVertexRepository().getOutputVertices(job.id);
+    t.is(outputs.length, 1);
+    t.is(outputs[0].actionType, ActionType.TranslateSubtitle);
+    const uploads: string[] = [];
+    s3.upload = async (path, kind, prefix) => {
+        t.is(kind, 'subtitle');
+        t.true((await readFile(path, 'utf8')).includes(good.c1));
+        uploads.push(path);
+        return `s3://videos/${prefix}.vtt`;
+    };
+    s3.objectExists = async (bucket, key) => bucket === 'videos' && key === `${outputs[0].id}.vtt`;
+    const messages: {subtitle: RemoteFile}[] = [];
+    const mq: RabbitMQService = {
+        initConsumer: async () => undefined, initPublisher: async () => undefined, consume: async queue => queue,
+        publish: async (exchange, key, message) => {
+            t.is(exchange, 'video_manager');
+            t.is(key, 'subtitle_complete');
+            t.notRegex(JSON.stringify(message), /private|metadata|processedFiles|\.mp4/);
+            messages.push(message);
+            return true;
+        }
+    };
+    const executor = new JobExecutor(config, sentry, mq, files, s3, db, null);
+    // tslint:disable-next-line:no-string-literal
+    await executor['notifyFinished'](job, outputs);
+    db.getJobRepository().getReconcilableFinishedJobs = async () => [job];
+    const reconciler = new JobReconciliationService(db, mq, config, sentry, s3);
+    t.is((await reconciler.reconcileFinishedJobs(['video'])).reconciled, 0);
+    t.is((await reconciler.reconcileFinishedJobs(['video'], 'retranslate')).reconciled, 1);
+    t.deepEqual(uploads, [outputs[0].outputPath]);
+    t.is(messages.length, 2);
+    t.deepEqual(messages[1].subtitle, messages[0].subtitle);
+    t.is(messages[0].subtitle.fileUri, `s3://videos/${outputs[0].id}.vtt`);
+});
 
 test('Read, draft by scene, review and repair pinned lines, then deliver three typed outputs before publishing memory', async t => {
     const { prepare, logs, guide, key, finish } = await fixture(t);

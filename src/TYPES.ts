@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -90,3 +90,4 @@ export const VIDEO_MANAGER_COMMAND_EXCHANGE = 'video_manager_command_exchange';
 // used for directly receive the complete message from video manager when using S3 mode
 export const VIDEO_COMPLETE_QUEUE = 'video_complete';
 export const VIDEO_COMPLETE_KEY = 'video_complete';
+export const SUBTITLE_COMPLETE_KEY = 'subtitle_complete';

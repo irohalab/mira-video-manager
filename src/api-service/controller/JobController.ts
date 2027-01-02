@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -66,7 +66,7 @@ export class JobController extends BaseHttpController implements interfaces.Cont
         try {
             jobs = await this._databaseService.getJobRepository(true).listJobs(status, bangumiId);
             return this.json({
-                data: jobs,
+                data: jobs.map(jobForDisplay),
                 status: 0
             });
         } catch (ex) {
@@ -77,24 +77,26 @@ export class JobController extends BaseHttpController implements interfaces.Cont
 
     /**
      * Reconcile finished jobs whose completion notification was never delivered
-     * to the streaming platform (e.g. jobs finished while the legacy RPC endpoint
-     * was unavailable). Re-publishes the VideoManagerMessage so the download
-     * manager re-runs its pipeline and emits the download_complete message.
+     * to the streaming platform. Replay video completions by default. An explicit
+     * retranslate operation replays only the latest subtitle per target language.
      *
      * The request body must provide the `videoFileIds` to reconcile (the UI knows
      * which video files are still pending), so only the matching finished jobs are
      * replayed.
      */
     @httpPost('/reconcile')
-    public async reconcileFinishedJobs(@requestBody() body: { videoFileIds: string[] }): Promise<IHttpActionResult> {
+    public async reconcileFinishedJobs(@requestBody() body: { videoFileIds: string[]; operation?: 'retranslate' }): Promise<IHttpActionResult> {
         const videoFileIds = body && Array.isArray(body.videoFileIds)
             ? body.videoFileIds.filter(id => typeof id === 'string' && id.length > 0)
             : [];
         if (videoFileIds.length === 0) {
             return JsonResultFactory(400, { message: 'videoFileIds is required and must be a non-empty array', status: 1 });
         }
+        if (body.operation !== undefined && body.operation !== 'retranslate') {
+            return JsonResultFactory(400, { message: 'Unknown reconciliation operation', status: 1 });
+        }
         try {
-            const result = await this._reconciliationService.reconcileFinishedJobs(videoFileIds);
+            const result = await this._reconciliationService.reconcileFinishedJobs(videoFileIds, body.operation);
             return this.json({
                 data: result,
                 status: 0
@@ -110,13 +112,14 @@ export class JobController extends BaseHttpController implements interfaces.Cont
         try {
             const job = await this._databaseService.getJobRepository().findOne({id: jobId});
             return this.json({
-                data: job,
+                data: jobForDisplay(job),
                 status: job ? 0 : 1
             });
         } catch (ex) {
             logger.warn(ex);
             return JsonResultFactory(500);
         }
+
     }
 
     @httpGet('/:jobId/vertex')
@@ -170,4 +173,11 @@ export class JobController extends BaseHttpController implements interfaces.Cont
         }
 
     }
+}
+
+function jobForDisplay(job: Partial<Job>): Partial<Job> {
+    if (job?.jobMessage?.operation !== 'retranslate') {
+        return job;
+    }
+    return { ...job, jobMessage: { ...job.jobMessage, otherFiles: [] } };
 }

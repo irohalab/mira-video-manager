@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -23,7 +23,9 @@ import { JobType } from '../../domains/JobType';
 import { MediaProbeResult } from '../../domains/Media/MediaProbeResult';
 import { ListeningTrack, ScriptFormat } from '../../domains/TranslateSubtitleAction';
 import { readRarSubtitle } from '../../processors/extractors/FileExtractor';
+import { S3Service } from '../../services/S3Service';
 import { LlmConfig } from '../../TYPES';
+import { ConfigManager } from '../../utils/ConfigManager';
 import { MediaContainer } from '../../utils/Runtime/MediaContainer';
 import { AgentPlanningError } from '../AgentPlanningError';
 import { PlanningInput } from '../ConversionPlanningAgent';
@@ -65,6 +67,31 @@ const run = promisify(execFile);
 
 export function allowsTranslation(job: JobMessage): boolean {
     return job.useAgent === true && job.jobType === JobType.NORMAL_JOB && job.agentConfig?.allowAiTranslation === true;
+}
+
+export function translationDurationMs(media: MediaContainer): number {
+    return Math.round((Number(media.getDefaultVideoStreamInfo()?.duration) || media.getDuration()) * 1000);
+}
+
+export function retranslationSource(job: JobMessage, config: ConfigManager) {
+    if (job.operation !== 'retranslate' || !allowsTranslation(job) || config.storageType() !== 'S3' ||
+        !job.videoId || !job.bangumiId || translationLanguage(job.agentConfig.targetSubtitleLanguage) !== job.targetSubtitleLanguage) {
+        throw new Error('Retranslation requires an authorized S3 job for the selected language.');
+    }
+    if (!config.llmConfig().listenerModel) {
+        throw new Error('Retranslation requires an audio listener.');
+    }
+    const source = job.otherFiles?.[0];
+    const meta = source?.artifactMeta;
+    if (job.otherFiles?.length !== 1 || meta?.kind !== 'subtitle' || meta.origin !== 'source' ||
+        meta.clientPlayable !== false || !meta.language?.trim() || !SCRIPT_EXT.test(`.${meta.format}`) ||
+        !source.fileUri?.startsWith(`s3://${S3Service.archiveBucket(config)}/`) ||
+        !job.videoFile?.fileUri?.startsWith(`s3://${config.s3publicConfig().videoBucket}/`) ||
+        [source, job.videoFile].some(file => !file.filename || /^[.]|[\\/\x00]/.test(file.filename)) ||
+        extname(source.filename).toLowerCase() !== `.${meta.format}` || source.filename === job.videoFile.filename) {
+        throw new Error('Expected a saved video and one private archived subtitle with language and format.');
+    }
+    return source;
 }
 
 export function indexSelector(index: number) {
@@ -154,7 +181,7 @@ export async function inspectSubtitlePolicy(input: PlanningInput, probe: MediaPr
     if (!permitted && !config.subtitleRequired) {
         return;
     }
-    const durationMs = Math.round((Number(media.getDefaultVideoStreamInfo()?.duration) || media.getDuration()) * 1000);
+    const durationMs = translationDurationMs(media);
     const target = config.targetSubtitleLanguage;
     const candidates: { track: ScriptTrack; count: number }[] = [];
     const bitmaps: { bitmapIndex: number; language: string }[] = [];

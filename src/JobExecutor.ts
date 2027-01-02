@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,7 +21,7 @@ import {
     META_JOB_KEY,
     META_JOB_QUEUE,
     NORMAL_JOB_KEY,
-    TYPES_VM, VIDEO_COMPLETE_KEY, VIDEO_COMPLETE_QUEUE,
+    SUBTITLE_COMPLETE_KEY, TYPES_VM, VIDEO_COMPLETE_KEY, VIDEO_COMPLETE_QUEUE,
     VIDEO_JOB_RESULT_KEY, VIDEO_MANAGER_COMMAND_EXCHANGE
 } from './TYPES';
 import { JobMessage } from './domains/JobMessage';
@@ -34,7 +34,7 @@ import { basename } from "path";
 import { JobApplication } from './JobApplication';
 import { ActionType } from './domains/ActionType';
 import { publishTranslationTerms } from './processors/TranslateSubtitleProcessor';
-import { uploadType } from './services/OutputFiles';
+import { retranslationOutput, subtitleCompleteMessage, uploadType } from './services/OutputFiles';
 import { FileManageService } from './services/FileManageService';
 import { CMD_CANCEL, CMD_PAUSE, CommandMessage } from './domains/CommandMessage';
 import { JobRepository } from './repository/JobRepository';
@@ -107,6 +107,8 @@ export class JobExecutor implements JobApplication {
         await this._rabbitmqService.initPublisher(VIDEO_MANAGER_EXCHANGE, 'direct', VIDEO_JOB_RESULT_KEY);
         await this._rabbitmqService.initPublisher(VIDEO_MANAGER_EXCHANGE, 'direct', VIDEO_COMPLETE_KEY);
         await this._rabbitmqService.initConsumer(VIDEO_MANAGER_EXCHANGE, 'direct', VIDEO_COMPLETE_QUEUE, VIDEO_COMPLETE_KEY, 1);
+        await this._rabbitmqService.initPublisher(VIDEO_MANAGER_EXCHANGE, 'direct', SUBTITLE_COMPLETE_KEY);
+        await this._rabbitmqService.initConsumer(VIDEO_MANAGER_EXCHANGE, 'direct', SUBTITLE_COMPLETE_KEY, SUBTITLE_COMPLETE_KEY, 1);
         await this._rabbitmqService.initConsumer(VIDEO_MANAGER_COMMAND_EXCHANGE, 'fanout', this.getCommandQueueName(), '');
         if (this.execMode === EXEC_MODE_META) {
             await this._rabbitmqService.initConsumer(JOB_EXCHANGE, 'direct', META_JOB_QUEUE, META_JOB_KEY, 1);
@@ -244,6 +246,13 @@ export class JobExecutor implements JobApplication {
             } catch (err) {
                 logger.error(err);
                 this._sentry.capture(err);
+                if (job?.jobMessage?.operation === 'retranslate') {
+                    if (!job.jobMessage.retranslationError) {
+                        job.status = JobStatus.UnrecoverableError;
+                        job.jobMessage.retranslationError = 'Could not upload the translated subtitle.';
+                    }
+                    await this._databaseService.getJobRepository().save(job);
+                }
             } finally {
                 await this.finalizeJM();
             }
@@ -279,6 +288,38 @@ export class JobExecutor implements JobApplication {
     // }
 
     private async notifyFinished(job: Job, outputVertices: Vertex[]): Promise<void> {
+        const published = job.jobMessage.operation === 'retranslate'
+            ? await this.notifySubtitleFinished(job, outputVertices)
+            : await this.notifyVideoFinished(job, outputVertices);
+        const translation = outputVertices.find(v => v.actionType === ActionType.TranslateSubtitle);
+        if (published && job.status === JobStatus.Finished && translation) {
+            try {
+                await publishTranslationTerms(job.jobMessage, translation, this._databaseService.getTranslationGuideRepository());
+            } catch {
+                logger.warn(`Failed to publish subtitle suggestions for job ${job.id}`);
+            }
+        }
+    }
+
+    private async notifySubtitleFinished(job: Job, outputs: Vertex[]): Promise<boolean> {
+        const vertex = retranslationOutput(job.jobMessage, outputs);
+        const uri = await this.s3Service.upload(vertex.outputPath, 'subtitle', vertex.id);
+        if (!uri) {
+            throw new Error('Retranslation requires S3 storage');
+        }
+        const message = subtitleCompleteMessage(job.jobMessage, vertex, uri);
+        try {
+            if (!await this._rabbitmqService.publish(VIDEO_MANAGER_EXCHANGE, SUBTITLE_COMPLETE_KEY, message)) {
+                throw new Error(`Could not publish subtitle completion for job ${job.id}`);
+            }
+        } catch (error) {
+            job.jobMessage.retranslationError = 'Subtitle uploaded but notification failed. Reconcile the retranslation.';
+            throw error;
+        }
+        return true;
+    }
+
+    private async notifyVideoFinished(job: Job, outputVertices: Vertex[]): Promise<boolean> {
         const msg = new VideoManagerMessage();
         msg.id = randomUUID();
         msg.processedFiles = outputVertices.map((vx) => {
@@ -326,15 +367,7 @@ export class JobExecutor implements JobApplication {
             }
             msg.metadata.thumbnailPath.fileUri = await this.s3Service.upload(thumbnailPath.fileLocalPath, 'image');
         }
-        const published = await this._rabbitmqService.publish(VIDEO_MANAGER_EXCHANGE, useS3 ? VIDEO_COMPLETE_KEY : VIDEO_MANAGER_GENERAL, msg);
-        const translation = outputVertices.find(v => v.actionType === ActionType.TranslateSubtitle);
-        if (published && job.status === JobStatus.Finished && translation) {
-            try {
-                await publishTranslationTerms(job.jobMessage, translation, this._databaseService.getTranslationGuideRepository());
-            } catch {
-                logger.warn(`Failed to publish subtitle suggestions for job ${job.id}`);
-            }
-        }
+        return this._rabbitmqService.publish(VIDEO_MANAGER_EXCHANGE, useS3 ? VIDEO_COMPLETE_KEY : VIDEO_MANAGER_GENERAL, msg);
     }
 
     private async sendJobFailureMessage(jobId: string) {

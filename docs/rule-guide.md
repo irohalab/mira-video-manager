@@ -150,3 +150,16 @@ Suggestions from earlier episodes are optional. Approve, correct or reject
 them, then choose **Save guide**. Only approved terms are binding. Changes
 apply to future translations, not previously published episodes.
 
+### Retranslate a published subtitle
+
+In the VideoFile details, choose **Retranslate subtitles** for the language
+you want to replace. This action is available for AI tracks with a saved
+video and archived original script. The current matching rule must allow AI
+translation and target the same language. Mira listens to the saved audio
+and translates the original script again using the current note and guide.
+You do not need `[force-ai-translation]`.
+
+The old subtitle stays playable until its replacement arrives. The video and
+other languages do not change. **Re-process** and **Re-process All** still
+run normal video processing; they do not use the archived script.
+

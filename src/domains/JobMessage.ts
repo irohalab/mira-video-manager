@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -27,6 +27,10 @@ export class JobMessage implements MQMessage {
     public itemId?: string;
     public subItemId?: string;
     public videoId: string;
+    public operation?: 'retranslate';
+    public requestId?: string;
+    public targetSubtitleLanguage?: string;
+    public retranslationError?: string;
     public actions: ActionMap | null;
     public useAgent?: boolean = false;
     public agentConfig?: AgentConfig | null = null;

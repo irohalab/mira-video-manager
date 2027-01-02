@@ -45,6 +45,25 @@ existing access policies.
 For both modes, serve WebVTT as `text/vtt` and allow the player origin to load
 subtitle files. Confirm that switching releases also switches subtitle tracks.
 
+### Retranslation
+
+Deploy the updated scheduler, all normal executors and Video Manager API
+before enabling the streaming-platform endpoint and UI. An older scheduler
+or executor can mistake a retranslation request for a full conversion.
+Retranslation requires S3, `s3:GetObject` on both the saved video and private
+source script, and a configured listener. Apply `mira-streaming-platform`
+migration `Migration20270101200216` before deploying the updated completion
+handler. It adds the durable `pending_subtitle_deletion` queue. Allow the
+streaming platform to use `s3:DeleteObject` for replaced `.vtt` and `.srt`
+objects in the configured public video bucket, not the private archive.
+Cleanup runs at startup and hourly, processing up to 100 due entries per run
+after a seven-day grace period. No bucket-wide expiration rule is needed.
+
+Core consumes `subtitle_complete` on the video manager
+exchange. After an upload with a missed notification, use `POST /job/reconcile`
+with `{"operation":"retranslate","videoFileIds":["<video-id>"]}` through the
+admin proxy. Omitting `operation` replays video completions instead.
+
 ### Models and timeouts
 
 Normal executors read the effective model and provider settings once at

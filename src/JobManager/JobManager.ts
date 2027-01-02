@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -33,6 +33,10 @@ import { JobMessage } from '../domains/JobMessage';
 import { JobMetadataHelper } from './JobMetadataHelper';
 import { AgentPlanningError } from '../agent/AgentPlanningError';
 import { AgentLogStreamEvent, ConversionPlanningAgent } from '../agent/ConversionPlanningAgent';
+import { retranslationGraph } from '../agent/PlanGraphCompiler';
+import { retranslationSource, selectListeningTrack, translationDurationMs } from '../agent/translation/SubtitlePolicy';
+import { probeMedia } from '../utils/VideoProber';
+import { MediaContainer } from '../utils/Runtime/MediaContainer';
 
 @injectable()
 export class JobManager {
@@ -70,19 +74,20 @@ export class JobManager {
         const jobLogFilePath = join(this._logPath, 'job-log.json');
         this._jobLogger = getFileLogger(jobLogFilePath);
 
-        const needsAgentPlanning = Boolean(this._job.jobMessage?.useAgent && !this._job.actionMap);
+        const retranslate = this._job.jobMessage.operation === 'retranslate';
+        const needsGraph = (retranslate || this._job.jobMessage.useAgent) && !this._job.actionMap;
 
-        if (needsAgentPlanning) {
-            // Clear any incomplete agent-log.json from a prior paused planning attempt before
-            // setting job status to Running, so live WebSocket tailers do not stop at an old LOG_END_FLAG.
-            await rm(join(this._logPath, 'agent-log.json'), { force: true });
-        } else {
+        if (!needsGraph) {
             if (this._job.status === JobStatus.Queueing && !resume) {
                 this._jobLogger.info('creating vertices');
                 await this._vm.createAllVertices(this._job);
             } else {
                 await this._vm.recreateCanceledVertices(this._job);
             }
+        } else if (!retranslate) {
+            // Clear any incomplete agent-log.json from a prior paused planning attempt before
+            // setting job status to Running, so live WebSocket tailers do not stop at an old LOG_END_FLAG.
+            await rm(join(this._logPath, 'agent-log.json'), { force: true });
         }
 
         if (!this._job.startTime) {
@@ -118,9 +123,11 @@ export class JobManager {
                     return vertexMap[vertexId].status === VertexStatus.Finished;
                 });
                 if (allVerticesFinished && this._job.status === JobStatus.Running) {
-                    this._job.status = JobStatus.MetaData;
-                    this._job = await jobRepo.save(this._job) as Job;
-                    this._job.metadata = await this._metaDataHelper.processMetaData(vertexMap, this._jobLogger);
+                    if (!retranslate) {
+                        this._job.status = JobStatus.MetaData;
+                        this._job = await jobRepo.save(this._job) as Job;
+                        this._job.metadata = await this._metaDataHelper.processMetaData(vertexMap, this._jobLogger);
+                    }
                     this._job.status = JobStatus.Finished;
                     this._job.finishedTime = new Date();
                     this._job = await jobRepo.save(this._job) as Job;
@@ -138,10 +145,31 @@ export class JobManager {
         this._jobLogger.info('start running');
         if (await this.prepareFiles(this._job.jobMessage) && this._job.status === JobStatus.Running) {
             this._jobLogger.info('Files Downloaded');
-            if (needsAgentPlanning) {
-                if (!(await this.planAndCreateVertices(jobRepo))) {
+            if (needsGraph && retranslate) {
+                try {
+                    const msg = this._job.jobMessage;
+                    const probe = await probeMedia(this._fileManager.getLocalPath(msg.videoFile.filename, msg.id));
+                    if (this._job.status !== JobStatus.Running) {
+                        return;
+                    }
+                    const media = new MediaContainer(probe);
+                    const duration = translationDurationMs(media);
+                    if (!media.videoStreamCount() || !Number.isFinite(duration) || duration <= 0) {
+                        throw new Error('Cannot determine the saved video duration.');
+                    }
+                    const graph = retranslationGraph(msg.agentConfig, this._configManager.llmConfig().translationModel,
+                        duration, selectListeningTrack(probe));
+                    this._job.actionMap = graph;
+                    msg.actions = graph;
+                    this._job = await jobRepo.save(this._job) as Job;
+                    await this._vm.createAllVertices(this._job);
+                } catch (error) {
+                    this._job.jobMessage.retranslationError = 'Cannot prepare the saved video for audio-assisted translation.';
+                    await this.onVxFailed(error);
                     return;
                 }
+            } else if (needsGraph && !(await this.planAndCreateVertices(jobRepo))) {
+                return;
             }
             if (this._job.status === JobStatus.Running) {
                 await this._vm.start(this._job, this._logPath);
@@ -308,6 +336,9 @@ export class JobManager {
 
     private async prepareFiles(jobMessage: JobMessage): Promise<boolean> {
         try {
+            if (jobMessage.operation === 'retranslate') {
+                retranslationSource(jobMessage, this._configManager);
+            }
             this._jobLogger.info(`Checking videoFile ${jobMessage.videoFile.filename} existence`);
             if (!await this._fileManager.checkExists(jobMessage.videoFile.filename, jobMessage.id)) {
                 this._jobLogger.info(`videoFile ${jobMessage.videoFile.filename} not found, start downloading`);
@@ -326,6 +357,9 @@ export class JobManager {
         } catch (err) {
             this._sentry.capture(err);
             this._jobLogger.error(err);
+            if (jobMessage.operation === 'retranslate') {
+                jobMessage.retranslationError = 'Check the listener, saved video and private subtitle archive.';
+            }
             this._job.status = JobStatus.UnrecoverableError;
             await this._databaseService.getJobRepository().save(this._job);
             this.events.emit(JobManager.EVENT_JOB_FAILED, this._job.id);

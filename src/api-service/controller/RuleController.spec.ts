@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -31,6 +31,7 @@ import { FakeSentry } from '../../test-helpers/FakeSentry';
 import { API_SERVER, bootstrap } from '../bootstrap';
 import { ActionType } from '../../domains/ActionType';
 import { JobStatus } from '../../domains/JobStatus';
+import { JobMessage } from '../../domains/JobMessage';
 import { VertexStatus } from '../../domains/VertexStatus';
 import { Job } from '../../entity/Job';
 import { Vertex } from '../../entity/Vertex';
@@ -68,9 +69,30 @@ test.serial('manual reprocessing preserves the provider item and episode IDs on 
     };
     await supertest(server).post('/rule/video-file').send({
         bangumiId: 'series', videoFileId: 'video', itemId: 'item-1', subItemId: 'episode-1',
-        fileUrl: 's3://bucket/video.mkv', filename: 'video.mkv'
+        fileUrl: 's3://bucket/video.mkv', filename: 'video.mkv',
+        operation: 'retranslate', otherFiles: [{fileUri: 's3://private/original.srt'}]
     }).expect(200);
-    t.like(published[0], { bangumiId: 'series', videoId: 'video', itemId: 'item-1', subItemId: 'episode-1' });
+    t.like(published[0], { bangumiId: 'series', videoId: 'video', itemId: 'item-1', subItemId: 'episode-1', otherFiles: [] });
+    t.notRegex(JSON.stringify(published), /retranslate|private/);
+});
+
+test.serial('job list and details link the retranslation without exposing its archived script', async t => {
+    const { server, container } = createApiServer();
+    t.teardown(() => closeServer(server));
+    const repo = container.get<DatabaseService>(TYPES.DatabaseService).getJobRepository();
+    const job = new Job();
+    job.jobMessage = Object.assign(new JobMessage(), {
+        operation: 'retranslate' as const, requestId: 'request',
+        otherFiles: [{ fileUri: 's3://private/original.srt', filename: 'source.srt' }]
+    });
+    await repo.save(job);
+    repo.listJobs = async () => [job];
+    for (const url of ['/job?status=all', `/job/${job.id}`]) {
+        const result = await supertest(server).get(url).expect(200);
+        t.regex(result.text, /"requestId":"request"/);
+        t.notRegex(result.text, /private|original.srt/);
+    }
+    t.is(job.jobMessage.otherFiles[0].fileUri, 's3://private/original.srt');
 });
 
 test.serial('RuleController validates explicit useAgent vs manual actions and returns detailed 400 error messages', async (t) => {

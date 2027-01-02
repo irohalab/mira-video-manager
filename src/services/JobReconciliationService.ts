@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -32,9 +32,9 @@ import { Job } from '../entity/Job';
 import { Vertex } from '../entity/Vertex';
 import { JobType } from '../domains/JobType';
 import { getStdLogger } from '../utils/Logger';
-import { VIDEO_COMPLETE_KEY } from '../TYPES';
+import { SUBTITLE_COMPLETE_KEY, VIDEO_COMPLETE_KEY } from '../TYPES';
 import { S3Service, S3UploadFileType } from './S3Service';
-import { uploadType } from './OutputFiles';
+import { retranslationOutput, subtitleCompleteMessage, uploadType } from './OutputFiles';
 
 const logger = getStdLogger();
 
@@ -71,41 +71,46 @@ export class JobReconciliationService {
                 @optional() private _s3Service?: S3Service) {
     }
 
-    public async reconcileFinishedJobs(videoFileIds: string[]): Promise<ReconciliationResult> {
+    public async reconcileFinishedJobs(videoFileIds: string[], operation?: 'retranslate'): Promise<ReconciliationResult> {
         const jobRepo = this._databaseService.getJobRepository(true);
         const vertexRepo = this._databaseService.getVertexRepository();
         const jobs = await jobRepo.getReconcilableFinishedJobs(videoFileIds);
 
         const result: ReconciliationResult = { reconciled: 0, skipped: 0, jobs: [] };
 
-        // A video file may have more than one finished job (e.g. reprocessed).
-        // Jobs are ordered by createTime DESC, so keep only the most recent job
-        // per videoId to avoid publishing duplicate messages.
-        const seenVideoIds = new Set<string>();
+        // Newest first. A subtitle must neither displace nor republish a video.
+        const seen = new Set<string>();
 
         for (const job of jobs) {
             try {
-                const videoId = job.jobMessage.videoId;
-                if (seenVideoIds.has(videoId)) {
+                const {videoId, targetSubtitleLanguage} = job.jobMessage;
+                const key = operation ? `${videoId}:${targetSubtitleLanguage}` : videoId;
+                if (job.jobMessage.operation !== operation || seen.has(key)) {
                     continue;
                 }
-                seenVideoIds.add(videoId);
+                seen.add(key);
                 const outputVertices = await vertexRepo.getOutputVertices(job.id);
-                if (outputVertices.length === 0 || !job.metadata) {
+                if (outputVertices.length === 0 || (!operation && !job.metadata)) {
                     logger.warn(`Skip reconciliation for job ${job.id}: no output files or metadata`);
                     result.skipped++;
                     continue;
                 }
-                const msg = await this.buildVideoManagerMessage(job, outputVertices);
-                const routingKey = this._configManager.storageType() === 'S3' ? VIDEO_COMPLETE_KEY : VIDEO_MANAGER_GENERAL;
+                const msg = operation ? await this.buildSubtitleMessage(job, outputVertices)
+                    : await this.buildVideoManagerMessage(job, outputVertices);
+                const routingKey = operation ? SUBTITLE_COMPLETE_KEY :
+                    this._configManager.storageType() === 'S3' ? VIDEO_COMPLETE_KEY : VIDEO_MANAGER_GENERAL;
                 const published = await this._mqService.publish(VIDEO_MANAGER_EXCHANGE, routingKey, msg);
                 if (published) {
+                    if (operation && job.jobMessage.retranslationError) {
+                        delete job.jobMessage.retranslationError;
+                        await jobRepo.save(job);
+                    }
                     result.reconciled++;
                     result.jobs.push({ jobId: job.id, videoId: msg.videoId, bangumiId: msg.bangumiId });
-                    logger.info(`Re-published VideoManagerMessage for job ${job.id}, videoId: ${msg.videoId}`);
+                    logger.info(`Re-published ${routingKey} for job ${job.id}, videoId: ${msg.videoId}`);
                 } else {
                     result.skipped++;
-                    logger.warn(`Failed to publish VideoManagerMessage for job ${job.id}`);
+                    logger.warn(`Failed to publish ${routingKey} for job ${job.id}`);
                 }
             } catch (ex) {
                 result.skipped++;
@@ -114,6 +119,15 @@ export class JobReconciliationService {
             }
         }
         return result;
+    }
+
+    private async buildSubtitleMessage(job: Job, outputs: Vertex[]) {
+        if (this._configManager.storageType() !== 'S3') {
+            throw new Error('Retranslation requires S3 storage');
+        }
+        const vertex = retranslationOutput(job.jobMessage, outputs);
+        const file = await this.toRemoteFile(vertex.outputPath, 'subtitle', job.jobMessageId, vertex.id, true, true);
+        return subtitleCompleteMessage(job.jobMessage, vertex, file.fileUri);
     }
 
     /**
