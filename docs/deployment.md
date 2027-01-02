@@ -4,6 +4,14 @@ For service operators. See the [README](../README.md#deployment) for process
 roles and base configuration. The [rule guide](./rule-guide.md) covers the
 controls available to administrators.
 
+## Scrub-bar previews
+
+New jobs generate 10x10 JPEG sheets with one preview every two seconds.
+Each preview is 72 pixels high (128x72 for 16:9). The player reads the frame
+dimensions from each video's metadata, so existing sheets remain compatible.
+To resize existing S3 sheets without reprocessing videos, use the
+`--resizeKeyframes` tool in `mira-streaming-platform`.
+
 ## Before enabling AI subtitle translation
 
 1. Review existing Agent rules for `allowAiTranslation: true`. This previously

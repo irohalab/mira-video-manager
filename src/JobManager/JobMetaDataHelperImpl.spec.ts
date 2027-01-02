@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -24,6 +24,7 @@ import { JobMetadataHelperImpl } from './JobMetadataHelperImpl';
 import { Vertex } from '../entity/Vertex';
 import { copyFile, mkdir, readdir, stat, unlink } from 'fs/promises';
 import { getStdLogger } from '../utils/Logger';
+import { getStreamsWithFfprobe } from '../utils/VideoProber';
 import { JobMetadataHelper } from './JobMetadataHelper';
 import { TYPES_VM } from '../TYPES';
 import { FakeSentry } from '../test-helpers/FakeSentry';
@@ -73,8 +74,10 @@ test('test generate metadata', async (t) => {
     t.true(!!metadata, 'metadata should not be null');
     t.true(/^#[0-9a-f]{6}/i.test(metadata.dominantColorOfThumbnail), 'dominant color should be a string');
     t.true(Number.isInteger(metadata.duration), `duration should be integer, ${metadata.duration}`);
-    t.true(metadata.frameWidth > 0, `frameSize should be greater than 0, ${metadata.frameWidth}`);
-    t.true(metadata.height > 0, `height should be greater than 0 ${metadata.height}`);
-    const f = await stat(metadata.keyframeImagePathList[0]);
-    t.true(f.isFile() && f.size > 0, 'keyframeImage should exists');
+    t.is(metadata.frameHeight, 72);
+    t.is(metadata.frameWidth, Math.round(72 * metadata.width / metadata.height));
+    const [sheet] = await getStreamsWithFfprobe(metadata.keyframeImagePathList[0]);
+    t.is(sheet.codec_name, 'mjpeg');
+    t.is(sheet.width, metadata.tileSize * metadata.frameWidth);
+    t.is(sheet.height, metadata.tileSize * metadata.frameHeight);
 });
