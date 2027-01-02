@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -32,10 +32,8 @@ import { StringDecoder } from 'string_decoder';
 
 const COMMAND_TIMEOUT = 30 * 60 * 1000;
 
-const TILE_SIZE = 10; // fixed tile size to avoid large image
-const SCALE_HEIGHT = 120;
-const FRAMES_INTERVAL = 5000; // milliseconds
-const MAX_PIC_WIDTH = 16256; // this is based on formula ((Width * 8) + 1024)*(Height + 128) < INT_MAX.
+const TILE_SIZE = 10;
+const SCALE_HEIGHT = 72;
 
 @injectable()
 export class JobMetadataHelperImpl implements JobMetadataHelper {
@@ -91,15 +89,11 @@ export class JobMetadataHelperImpl implements JobMetadataHelper {
     public async generatePreviewImage(videoPath: string, metaData: VideoOutputMetadata, jobLogger: pino.Logger): Promise<void> {
         metaData.tileSize = TILE_SIZE;
         metaData.frameHeight = SCALE_HEIGHT;
-        metaData.frameWidth = Math.round(SCALE_HEIGHT * (metaData.width/metaData.height));
-        // unlikely we need to calculate this as tileSize will be a small value
-        // if (metaData.tileSize * metaData.frameWidth > MAX_PIC_WIDTH) {
-        //     metaData.tileSize = Math.floor(MAX_PIC_WIDTH / metaData.frameWidth);
-        // }
+        metaData.frameWidth = Math.max(1, Math.round(SCALE_HEIGHT * metaData.width / metaData.height));
         const imageDirPath = dirname(videoPath);
         const imageFilenameBase = `keyframes-${basename(videoPath, extname(videoPath))}`;
         const keyframeImagePath = join(imageDirPath, `${imageFilenameBase}-%3d.jpg`);
-        // generate tiles for key frames every 1 second
+        // The scrub bar indexes one preview every two seconds.
         await this.runCommand('ffmpeg', ['-y', '-i', videoPath,
             '-an',
             '-vsync', '0',
