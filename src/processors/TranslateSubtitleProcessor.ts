@@ -24,7 +24,7 @@ import { Readable } from 'stream';
 import { LlmApiError } from '../agent/LlmApiError';
 import { LlmClient, LlmUsage } from '../agent/LlmClient';
 import { AudioComparisonClient, compareWindow } from '../agent/translation/AudioComparison';
-import { allowsTranslation } from '../agent/translation/SubtitlePolicy';
+import { allowsTranslation, retranslationSource } from '../agent/translation/SubtitlePolicy';
 import { SubtitleWorker } from '../agent/translation/SubtitleWorker';
 import { readScript } from '../agent/translation/TimedText';
 import { TranslationContext } from '../agent/translation/TranslationContext';
@@ -33,6 +33,7 @@ import { translationLanguage } from '../domains/AgentConfig';
 import { ExtractAction } from '../domains/ExtractAction';
 import { ExtractTarget } from '../domains/ExtractTarget';
 import { JobMessage } from '../domains/JobMessage';
+import { OutputArtifactMeta } from '../domains/OutputArtifactMeta';
 import { ScriptFormat, TranslateSubtitleAction, TranslationFormat } from '../domains/TranslateSubtitleAction';
 import { Vertex } from '../entity/Vertex';
 import { earlierSuggestions, TranslationGuideRepository } from '../repository/TranslationGuideRepository';
@@ -51,7 +52,7 @@ export class TranslateSubtitleProcessor implements VideoProcessor {
     private controller = new AbortController();
     private log: (msg: string, channel: 'stdout' | 'stderr') => void;
     private job: JobMessage;
-    private source: Vertex;
+    private source: { path: string; meta: OutputArtifactMeta };
     private reference?: Vertex;
     private audio?: Vertex;
     private usage: LlmUsage = {};
@@ -89,13 +90,23 @@ export class TranslateSubtitleProcessor implements VideoProcessor {
             }
             return parent;
         };
-        this.source = resolve(bindings.subtitle, ExtractTarget.Subtitle);
-        this.reference = bindings.referenceSubtitle && resolve(bindings.referenceSubtitle, ExtractTarget.Subtitle);
         this.audio = bindings.audio && resolve(bindings.audio, ExtractTarget.AudioStream);
-        if (this.source.action.outputArtifact?.origin !== 'source' || this.source.action.outputArtifact.clientPlayable !== false ||
-            this.source === this.reference || this.reference?.action.outputArtifact || this.audio?.action.outputArtifact ||
-            parents.length !== 1 + Number(!!this.audio) + Number(!!this.reference)) {
-            throw new Error('Invalid translation extraction bindings');
+        if (job.operation === 'retranslate') {
+            const archive = retranslationSource(job, this.config);
+            if (bindings.subtitle || bindings.referenceSubtitle || parents.length !== 1 || !this.audio ||
+                this.audio.action.outputArtifact || vertex.downstreamVertexIds.length) {
+                throw new Error('Retranslation requires only the audio extraction parent');
+            }
+            this.source = { path: this.files.getLocalPath(archive.filename, job.id), meta: archive.artifactMeta };
+        } else {
+            const source = resolve(bindings.subtitle, ExtractTarget.Subtitle);
+            this.reference = bindings.referenceSubtitle && resolve(bindings.referenceSubtitle, ExtractTarget.Subtitle);
+            if (source.action.outputArtifact?.origin !== 'source' || source.action.outputArtifact.clientPlayable !== false ||
+                source === this.reference || this.reference?.action.outputArtifact || this.audio?.action.outputArtifact ||
+                parents.length !== 1 + Number(!!this.audio) + Number(!!this.reference)) {
+                throw new Error('Invalid translation extraction bindings');
+            }
+            this.source = { path: source.outputPath, meta: source.action.outputArtifact };
         }
         action.outputArtifact.model = translationModel;
         this.job = job;
@@ -111,9 +122,9 @@ export class TranslateSubtitleProcessor implements VideoProcessor {
         const progress = (msg: string) => this.log?.(msg, 'stdout');
         const onUsage = (usage: LlmUsage) => this.recordUsage(usage);
         signal.throwIfAborted();
-        const primary = await readScript(this.source.outputPath, signal);
+        const primary = await readScript(this.source.path, signal);
         const secondary = this.reference && await readScript(this.reference.outputPath, signal);
-        const sourceMeta = this.source.action.outputArtifact;
+        const sourceMeta = this.source.meta;
         const guide = await this.database.getTranslationGuideRepository().get({ bangumiId: job.bangumiId, language });
         const header = {
             job: job.jobId, action: action.id, video: job.videoId, series: job.bangumiId, episode: job.fileMapping?.episodeNo,

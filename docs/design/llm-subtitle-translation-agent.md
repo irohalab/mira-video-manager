@@ -5,7 +5,8 @@ the [video conversion agent](./llm-video-conversion-agent.md). Follow the
 [deployment prerequisites](../deployment.md#before-enabling-ai-subtitle-translation) before
 enabling it. Static rules and metadata jobs do not run the translator.
 See [component contracts and UI flows](#7-component-contracts-and-ui-flows)
-for the changes outside the executor.
+for the changes outside the executor. [Retranslation](#10-retranslation)
+is a separate operation for an existing AI subtitle.
 
 The common case is a Japanese episode with a complete English subtitle track
 and no Chinese subtitles. **The English track is the primary translation
@@ -411,9 +412,9 @@ outputs; delivery and replay do not require a fixed file count. Do not mark
 waits for all vertices, and [metadata generation](../../src/JobManager/JobMetadataHelperImpl.ts)
 selects the video. Keep [delivery](../../src/JobExecutor.ts) and
 [reconciliation](../../src/services/JobReconciliationService.ts) consistent.
-The archive enables future text-only retranslation; it cannot substitute for
-audio if a future run requires listening. A separate retranslation job is out
-of scope.
+The archive preserves the timed source, not the audio. The
+[retranslation job](#10-retranslation) uses both the archived script
+and the saved video.
 
 ## 7. Component contracts and UI flows
 
@@ -596,3 +597,159 @@ If a track fails to load, notify the viewer and keep the video playing.
    deployment model. Require structural checks and a demonstrated reduction
    in translation errors before wider rollout. Review existing rules
    with the previously inert `allowAiTranslation` flag before enabling paid work.
+
+## 10. Retranslation
+
+Replace one published AI subtitle for one VideoFile, using the current rule
+and translation guide. Keep the existing track playable until its replacement
+is published. The original download is not required. This flow targets S3
+storage and requires an audio listener.
+
+### Admin UI (`mira-ui`)
+
+* Add a separate **Retranslate subtitles** button beside **Re-process** in
+  the VideoFile detail panel. **Re-process**, **Re-process All** and Download
+  Manager's resend retain their existing behavior. Neither manual conversion
+  graphs nor the AI conversion planner receive the archived subtitle.
+* For a saved, downloaded VideoFile, show the action when the admin response
+  identifies a replaceable AI track and a private source. Show the target
+  language in the confirmation. If there are several AI tracks, identify the
+  one to replace; the selection cannot override the rule's target.
+  Explain that this runs AI translation again using the saved audio and the
+  latest guide, without changing the video. No new rule editor or bulk action.
+* Disable repeat submission while the request is pending. Report **Retranslation
+  requested** only after the server accepts it, not **Subtitle replaced**.
+  Refresh the linked job for the selected VideoFile and surface request or
+  job failures. Label the job **Retranslation** in the list and detail view.
+  Show the two vertices and the existing private **AI Translator Chat Log**
+  on the translator. Neither render nor subscribe to the planner log.
+
+### Request and rule selection (`mira-streaming-platform`, `mira-shared`, `mira-video-manager`)
+
+1. Expose only `retranslatableLanguages` in the admin VideoFile response,
+   not the hidden `subtitleFiles` array. The admin endpoint
+   `POST /admin/video-process/video-file/:id/retranslate` accepts only
+   `{ "language": "zh-Hans" }` (use the existing track's language). It
+   requires `admin_video_process` and returns `202` with `requestId` to
+   match the queued job. Resolve the saved video,
+   private source and current AI track from the same VideoFile on the server.
+   Reject missing or ambiguous inputs. Never accept storage paths from the UI.
+2. Send an explicit `operation: 'retranslate'` request to the scheduler via
+   the existing download-message exchange and routing key, without asking
+   Download Manager to resend anything. Carry the saved MP4 in `videoFile`,
+   the private original script and its language/format in `otherFiles[0]`,
+   `targetSubtitleLanguage`, `bangumiId`, `videoId` and available provider
+   `itemId`/`subItemId`. Only this operation supplies the archived script.
+   Keep private storage locations out of browser-facing job responses and logs.
+3. [JobScheduler](../../src/JobScheduler.ts) uses the existing rule precedence:
+   a VideoFile rule overrides Bangumi rules, otherwise use the first matching
+   Bangumi rule by priority. Require an Agent rule with `allowAiTranslation`
+   and the same target language. Take the output format and translator's note
+   from that rule. The explicit request replaces an existing translation;
+   it does not need `[force-ai-translation]`. Report an ineligible rule as a
+   failure, never fall back to conversion, metadata processing or another rule.
+4. Persist the operation on the [JobMessage](../../src/domains/JobMessage.ts).
+   Use `NORMAL_JOB` and the existing normal executor queue. Keep `useAgent`
+   and the authorized rule configuration for translation, but distinguish
+   retranslation from conversion planning. Missing operation means unchanged
+   legacy behavior.
+
+### Fixed execution graph (`mira-video-manager`)
+
+```text
+Saved MP4 --------> [Extract audio] ----> [Translate subtitle] ---> New VTT/SRT
+                                                   ^
+Archived timed script (downloaded input) -----------+
+```
+
+* In [JobManager](../../src/JobManager/JobManager.ts), recognize retranslation
+  before deciding whether to plan or create vertices. Reuse `prepareFiles`
+  for both downloads. Probe the saved MP4 for duration and use
+  [selectListeningTrack](../../src/agent/translation/SubtitlePolicy.ts) for
+  the audio index and timing offset. Do not reuse stream indexes from the
+  original download. Fail if the listener or a usable audio track is missing;
+  do not silently switch to text-only translation.
+* Construct and persist the fixed action map once, then use the existing
+  vertex creation and resume paths. Exactly two vertices: audio extraction
+  and terminal translation. No planner, conversion dry-run, subtitle extraction,
+  conversion or video validation vertex. The audio is temporary, not an output
+  artifact. No changes to manual rule permissions or the conversion compiler.
+* [TranslateSubtitleProcessor](../../src/processors/TranslateSubtitleProcessor.ts)
+  accepts the downloaded private source directly **only for retranslation**.
+  Verify its role, format and language; keep normal translation's extraction
+  bindings intact. Reuse the audio listener, provider context, latest guide,
+  review, subtitle integrity checks, checkpoints and cancellation behavior.
+* Once both vertices finish, skip video metadata generation for this operation
+  only. Finish the job without thumbnails or keyframes. Keep normal completion
+  checks for all other jobs.
+
+### Result delivery and replacement
+
+Use a separate completion method in [JobExecutor](../../src/JobExecutor.ts).
+Upload only the new playable sidecar under a new object key. After upload,
+publish on `VIDEO_MANAGER_EXCHANGE` with routing key and queue
+`subtitle_complete`. Define the contract in `mira-shared`:
+
+```ts
+interface SubtitleCompleteMessage extends MQMessage {
+    bangumiId: string;
+    videoId: string;
+    subtitle: RemoteFile;
+}
+```
+
+`subtitle.fileUri` is the new storage URI. `subtitle.artifactMeta` carries
+`kind: 'subtitle'`, `origin: 'ai'`, `clientPlayable: true`, language, format
+and model. Do not send the source, MP4 or video metadata. Preserve translation
+suggestion publication after successful notification. Reconciliation must
+replay the subtitle message from the uploaded artifact without requiring video
+metadata or displacing a full video job from video reconciliation. Pass
+`operation: "retranslate"` with `videoFileIds` to `POST /job/reconcile`
+to replay the latest retranslation per language, not a video completion.
+
+In `mira-streaming-platform`, keep three handlers in `VideoFileCompleteService`:
+
+* `onVideoFileComplete` parses Download Manager's filesystem result.
+* `onVideoCompleted` parses Video Manager's S3 video result. Neither video
+  handler calls the other. Share only the common video and episode updates
+  in a private method after each handler resolves its own input.
+* `onSubtitleCompleted` handles `subtitle_complete` independently. Check the
+  URI and playable AI metadata, look up the completed VideoFile by `videoId`
+  and `bangumiId`, and replace only the existing AI entry for that language
+  in `subtitleFiles`, including its metadata. **Last received result wins.**
+  Repeated delivery replaces the same entry, never appends a duplicate.
+  Do not require an expected previous URL or rank jobs by creation time.
+
+Preserve the private source, other languages, video URL, metadata, images,
+VideoFile and episode statuses, and episode update time. No public playback
+API change or player change is needed. The next episode fetch
+returns the replacement through the existing `subtitleTracks` projection.
+
+### Retiring a replaced AI subtitle
+
+In the same transaction as the replacement, queue the displaced AI subtitle
+URI in `pending_subtitle_deletion` for deletion seven days later. Identical
+URLs do not schedule a deletion. If a restored track is replaced again, its
+grace period starts over. This is measured from replacement, not upload.
+
+The streaming platform's `SubtitleCleanupService` claims due rows one at a
+time with `FOR UPDATE SKIP LOCKED`. Delete only subtitle objects in the
+configured video bucket. Check all VideoFiles, including every subtitle
+language and source, before deleting. A live reference cancels the deletion;
+storage failures leave the entry queued for retry. The source archive and
+other tracks are never cleanup targets.
+
+### Acceptance checks
+
+* Verify only the new button submits retranslation. Check file-specific rule
+  precedence, disabled translation, target mismatch and missing archives.
+  Existing reprocessing must not fetch an archived script.
+* Assert exactly two vertices, listener input from the saved video, no planner
+  call or video metadata work, one subtitle upload and one `subtitle_complete`
+  notification. Failed or canceled translation must leave playback untouched.
+* Exercise both existing video handlers, subtitle-only replay and two results
+  for the same language received in reverse job order. Verify the last result
+  is visible, other tracks and video/episode fields are unchanged, and no
+  private source URI reaches the UI.
+* Check the seven-day boundary, duplicate delivery, reactivation, shared
+  references, rollback, concurrent cleanup and retries after storage errors.

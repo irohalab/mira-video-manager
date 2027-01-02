@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -55,11 +55,13 @@ import { JobType } from './domains/JobType';
 import { ValidateAction } from './domains/ValidateAction';
 import axios from 'axios';
 import { JobFailureMessage } from './domains/JobFailureMessage';
+import { translationLanguage } from './domains/AgentConfig';
 
 const JOB_STATUS_CHECK_INTERVAL = 15 * 60 * 1000;
 const sleep = promisify(setTimeout);
 
 const logger = getStdLogger();
+type ProcessingRequest = DownloadMQMessage & Pick<JobMessage, 'itemId' | 'subItemId' | 'operation' | 'targetSubtitleLanguage'>;
 
 @injectable()
 export class JobScheduler implements JobApplication {
@@ -149,7 +151,7 @@ export class JobScheduler implements JobApplication {
         return false;
     }
 
-    private async onDownloadMessage(msg: DownloadMQMessage): Promise<void> {
+    private async onDownloadMessage(msg: ProcessingRequest): Promise<void> {
         let appliedRule: VideoProcessRule = null;
         let conditionVideoFilePromise: Promise<RemoteFile>;
         let conditionVideoFileDownloadStarted = false;
@@ -264,13 +266,13 @@ export class JobScheduler implements JobApplication {
         msg.jobId = job.id;
         job.jobMessage = msg;
         job.jobMessageId = msg.id;
-        job.status = JobStatus.Queueing;
+        job.status = msg.retranslationError ? JobStatus.UnrecoverableError : JobStatus.Queueing;
         job.createTime = new Date();
         job.actionMap = msg.actions ?? null;
         await this._databaseService.getJobRepository().save(job);
     }
 
-    private async dispatchJob(appliedRule: VideoProcessRule, msg: DownloadMQMessage & Pick<JobMessage, 'itemId' | 'subItemId'>): Promise<void> {
+    private async dispatchJob(appliedRule: VideoProcessRule, msg: ProcessingRequest): Promise<void> {
         const jobMessage = new JobMessage();
         jobMessage.id = randomUUID();
         jobMessage.bangumiId = msg.bangumiId;
@@ -282,6 +284,19 @@ export class JobScheduler implements JobApplication {
         jobMessage.fileMapping = msg.fileMapping;
         jobMessage.downloadAppId = msg.downloadManagerId;
         jobMessage.downloadTaskId = msg.downloadTaskId;
+        if (msg.operation === 'retranslate') {
+            jobMessage.operation = msg.operation;
+            jobMessage.requestId = msg.id;
+            jobMessage.targetSubtitleLanguage = msg.targetSubtitleLanguage;
+            jobMessage.jobType = JobType.NORMAL_JOB;
+            if (!appliedRule?.useAgent || appliedRule.agentConfig?.allowAiTranslation !== true ||
+                translationLanguage(appliedRule.agentConfig.targetSubtitleLanguage) !== msg.targetSubtitleLanguage) {
+                jobMessage.retranslationError = 'The applicable rule must allow AI translation for the selected language.';
+                logger.warn({videoId: msg.videoId, ruleId: appliedRule?.id}, jobMessage.retranslationError);
+                await this.newJob(jobMessage);
+                return;
+            }
+        }
         if (appliedRule) {
             logger.info({message: 'condition matched', video_id: msg.videoId, ruleId: appliedRule.id});
             jobMessage.jobType = JobType.NORMAL_JOB;
@@ -304,10 +319,11 @@ export class JobScheduler implements JobApplication {
         }
 
         await this.newJob(jobMessage);
-        this._rabbitmqService.publish(JOB_EXCHANGE, appliedRule ? NORMAL_JOB_KEY : META_JOB_KEY, jobMessage)
-            .then(() => {
-                logger.info('dispatched job ' + jobMessage.id);
-            });
+        const published = await this._rabbitmqService.publish(JOB_EXCHANGE, appliedRule ? NORMAL_JOB_KEY : META_JOB_KEY, jobMessage);
+        if (!published) {
+            throw new Error(`Failed to dispatch job ${jobMessage.jobId}`);
+        }
+        logger.info('dispatched job ' + jobMessage.id);
     }
 
     private checkJobStatus(): void {

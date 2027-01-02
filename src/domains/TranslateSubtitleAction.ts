@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -30,7 +30,7 @@ export interface ListeningTrack {
 
 export class TranslateSubtitleAction extends Action {
     public type = ActionType.TranslateSubtitle;
-    public inputBindings: { subtitle: string; referenceSubtitle?: string; audio?: string };
+    public inputBindings: { subtitle?: string; referenceSubtitle?: string; audio?: string };
     public durationMs: number;
     public audioTrack?: ListeningTrack;
 }

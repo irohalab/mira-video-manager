@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -346,7 +346,7 @@ export class S3Service {
             throw error; // Re-throw the parsing error
         }
 
-        console.log(`Attempting to download s3://${s3Bucket}/${s3Key} to ${destPath}`);
+        logger.info(`Downloading S3 object to ${destPath}`);
 
         try {
             const getObjectCommand = new GetObjectCommand({
@@ -365,10 +365,10 @@ export class S3Service {
             // Use pipeline to handle stream errors and backpressure correctly
             await pipeline(response.Body, fileStream);
 
-            console.log(`Successfully downloaded s3://${s3Bucket}/${s3Key} to ${destPath}`);
+            logger.info(`Downloaded S3 object to ${destPath}`);
         } catch (error) {
             console.error(
-                `Failed to download s3://${s3Bucket}/${s3Key} to ${destPath}:`,
+                `Failed to download S3 object to ${destPath}:`,
                 error,
             );
             // Attempt to clean up partially downloaded file on error

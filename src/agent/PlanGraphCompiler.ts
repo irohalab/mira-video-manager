@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,13 +16,13 @@
 
 import { ActionMap } from '../domains/ActionMap';
 import { ActionType } from '../domains/ActionType';
-import { translationLanguage } from '../domains/AgentConfig';
+import { AgentConfig, translationLanguage } from '../domains/AgentConfig';
 import { ConvertAction, ConvertInputRole } from '../domains/ConvertAction';
 import { ExtractAction } from '../domains/ExtractAction';
 import { ExtractSource } from '../domains/ExtractSource';
 import { ExtractTarget } from '../domains/ExtractTarget';
 import { OutputArtifactFormat, OutputArtifactMeta } from '../domains/OutputArtifactMeta';
-import { TranslateSubtitleAction } from '../domains/TranslateSubtitleAction';
+import { ListeningTrack, TranslateSubtitleAction } from '../domains/TranslateSubtitleAction';
 import { ValidateAction } from '../domains/ValidateAction';
 import { AudioExtractor } from '../processors/extractors/AudioExtractor';
 import { DefaultExtractor } from '../processors/extractors/DefaultExtractor';
@@ -423,17 +423,8 @@ export function compilePlanToActionMap(nodes: PlannedNode[], translation?: Verif
             }
             actionMap[act.id] = act;
         } else if (node.type === 'translate_subtitle') {
-            const act = new TranslateSubtitleAction();
-            act.id = node.id;
-            act.inputBindings = Object.fromEntries(node.inputs.map(i => [i.role, i.fromNodeId])) as TranslateSubtitleAction['inputBindings'];
-            act.durationMs = translation.durationMs;
-            act.audioTrack = translation.audio;
-            act.outputArtifact = {
-                kind: 'subtitle', origin: 'ai', clientPlayable: true,
-                format: translation.config.translationFormat || 'vtt',
-                language: translationLanguage(translation.config.targetSubtitleLanguage),
-                model: translation.model
-            };
+            const act = translationAction(node.id, translation.config, translation.model, translation.durationMs, translation.audio);
+            act.inputBindings = Object.fromEntries(node.inputs.map(i => [i.role, i.fromNodeId]));
             actionMap[act.id] = act;
         } else if (node.type === 'validate') {
             const p = (node.params || {}) as ValidatePlanParams;
@@ -621,16 +612,41 @@ export function compilePlanToActionMap(nodes: PlannedNode[], translation?: Verif
     return { valid: true, actionMap, warnings };
 }
 
+function translationAction(id: string, config: AgentConfig, model: string, durationMs: number, audio?: ListeningTrack) {
+    const act = new TranslateSubtitleAction();
+    act.id = id;
+    act.durationMs = durationMs;
+    act.audioTrack = audio;
+    act.outputArtifact = {
+        kind: 'subtitle', origin: 'ai', clientPlayable: true,
+        format: config.translationFormat || 'vtt', language: translationLanguage(config.targetSubtitleLanguage), model
+    };
+    return act;
+}
+
+function audioExtraction(track: ListeningTrack) {
+    return {
+        extractorId: 'Audio' as const, extractFrom: ExtractSource.VideoFile, extractTarget: ExtractTarget.AudioStream,
+        outputExtname: 'mka', extraData: { ...indexSelector(track.index), alignStart: true }
+    };
+}
+
+export function retranslationGraph(config: AgentConfig, model: string, durationMs: number, track: ListeningTrack): ActionMap {
+    const audio = Object.assign(new ExtractAction(), audioExtraction(track), { id: 'audio' });
+    const translate = translationAction('translate', config, model, durationMs, track);
+    translate.inputBindings = { audio: audio.id };
+    translate.upstreamActionIds = [audio.id];
+    audio.downstreamIds = [translate.id];
+    return { audio, translate };
+}
+
 export function translationInputs(plan: VerifiedTranslation): Map<PlannedNodeInput['role'], ExtractPlanParams> {
     const inputs = new Map<PlannedNodeInput['role'], ExtractPlanParams>([['subtitle', scriptExtraction(plan.source)]]);
     if (plan.reference) {
         inputs.set('referenceSubtitle', scriptExtraction(plan.reference));
     }
     if (plan.audio) {
-        inputs.set('audio', {
-            extractorId: 'Audio', extractFrom: 'VideoFile', extractTarget: 'AudioStream',
-            outputExtname: 'mka', extraData: { ...indexSelector(plan.audio.index), alignStart: true }
-        });
+        inputs.set('audio', audioExtraction(plan.audio));
     }
     return inputs;
 }

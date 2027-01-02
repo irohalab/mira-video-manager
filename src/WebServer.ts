@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 IROHA LAB
+ * Copyright 2027 IROHA LAB
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -35,7 +35,7 @@ import {
 } from '@irohalab/mira-shared';
 import { RascalImpl } from '@irohalab/mira-shared/services/RascalImpl';
 import { getStdLogger } from './utils/Logger';
-import { KEY_DOWNLOAD_MESSAGE, VIDEO_COMPLETE_KEY, VIDEO_MANAGER_COMMAND_EXCHANGE } from './TYPES';
+import { KEY_DOWNLOAD_MESSAGE, SUBTITLE_COMPLETE_KEY, VIDEO_COMPLETE_KEY, VIDEO_MANAGER_COMMAND_EXCHANGE } from './TYPES';
 
 const startAs = process.env.START_AS;
 
@@ -63,6 +63,7 @@ databaseService.start()
             await rabbitMQService.initPublisher(DOWNLOAD_MESSAGE_EXCHANGE, 'direct', KEY_DOWNLOAD_MESSAGE);
             await rabbitMQService.initPublisher(VIDEO_MANAGER_EXCHANGE, 'direct', VIDEO_MANAGER_GENERAL);
             await rabbitMQService.initPublisher(VIDEO_MANAGER_EXCHANGE, 'direct', VIDEO_COMPLETE_KEY);
+            await rabbitMQService.initPublisher(VIDEO_MANAGER_EXCHANGE, 'direct', SUBTITLE_COMPLETE_KEY);
             return await rabbitMQService.initPublisher(VIDEO_MANAGER_COMMAND_EXCHANGE, 'fanout', '');
         }
     })
